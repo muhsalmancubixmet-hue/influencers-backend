@@ -485,4 +485,64 @@ class AdminMediaAssetApiTests(TestCase):
         self.assertEqual(audit.action, 'DELETE_MEDIA_ASSET')
 
 
+class AiAssistantProxyTests(TestCase):
+    """
+    Tests validating server-side AI proxy auth, quota gating, and deterministic fallback.
+    """
+
+    def setUp(self) -> None:
+        from django.core.cache import cache
+        from rest_framework.test import APIClient
+
+        cache.clear()
+        self.client = APIClient()
+        self.creator_user = User.objects.create_user(
+            username='ai_creator',
+            email='ai.creator@example.com',
+            password='SecurePassword123!',
+            role=UserRole.CREATOR,
+            is_active=True,
+        )
+
+    def test_ai_endpoints_require_authentication(self) -> None:
+        """Anonymous requests to AI endpoints must be rejected with 401."""
+        self.assertEqual(
+            self.client.post('/api/v1/ai/chat-reply/', {'brand_name': 'Kochi Cafe'}).status_code,
+            401,
+        )
+
+    def test_ai_chat_reply_and_brand_pitch_return_clean_output(self) -> None:
+        """Authenticated creators receive natural fallback responses when key is unset."""
+        self.client.force_authenticate(user=self.creator_user)
+
+        res_chat = self.client.post(
+            '/api/v1/ai/chat-reply/',
+            {
+                'brand_name': 'cubelogs',
+                'last_brand_message': 'Could you share an estimated date for the next draft upload?',
+                'creator_cue': 'hey how are you',
+            },
+            format='json',
+        )
+        self.assertEqual(res_chat.status_code, 200)
+        self.assertIn('cubelogs', res_chat.data['text'])
+        self.assertFalse(res_chat.data['is_pro'])
+
+        res_pitch = self.client.post(
+            '/api/v1/ai/brand-pitch/',
+            {
+                'brand_name': 'Kalyan Silks',
+                'industry': 'Fashion & Lifestyle',
+                'creator_niche': 'Lifestyle Reels',
+                'creator_handle': '@ananya',
+                'format': 'DM',
+                'tone': 'creative',
+            },
+            format='json',
+        )
+        self.assertEqual(res_pitch.status_code, 200)
+        self.assertIn('Kalyan Silks', res_pitch.data['text'])
+
+
+
 

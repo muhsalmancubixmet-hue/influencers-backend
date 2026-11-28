@@ -103,6 +103,14 @@ def send_inquiry_reply(
     except (Inquiry.DoesNotExist, ValueError, ValidationError):
         raise ValidationError(f"Inquiry '{inquiry_id}' not found.")
 
+    # Step 1: Enforce server-side contact & mobile leakage guard before database persistence
+    from apps.campaigns.contact_guard import validate_message_or_raise_and_flag
+    validate_message_or_raise_and_flag(
+        sender=sender,
+        body=body,
+        inquiry=inquiry,
+    )
+
     with transaction.atomic():
         message = InquiryMessage.objects.create(
             inquiry=inquiry,

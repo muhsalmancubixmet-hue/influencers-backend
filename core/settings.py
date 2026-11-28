@@ -97,6 +97,7 @@ INSTALLED_APPS = [
     'apps.campaigns',
     'apps.websites',
     'apps.billing',
+    'apps.social_feed',
 ]
 
 MIDDLEWARE = [
@@ -171,6 +172,9 @@ def _build_sqlite_config():
     return {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': db_path,
+        'OPTIONS': {
+            'timeout': 30,
+        },
     }
 
 
@@ -468,6 +472,8 @@ REST_FRAMEWORK = {
         'user': '120/minute',
         'auth': '5/minute',
         'inquiry': '10/minute',
+        'ai': '30/minute',
+        'public_feed': '60/minute',
     },
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,
@@ -537,4 +543,7 @@ SPECTACULAR_SETTINGS = {
 RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '')
 RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '')
 RAZORPAY_MODE = os.environ.get('RAZORPAY_MODE', 'test')
+
+# Google Gemini Generative AI Server Key (keep strictly server-side; never expose in frontend bundles)
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 

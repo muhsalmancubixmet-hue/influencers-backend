@@ -1000,7 +1000,9 @@ class BusinessInquiryMessagesView(APIView):
 
         from apps.campaigns.models import Inquiry, InquiryMessage
         from apps.campaigns.api.v1.serializers import InquiryMessageSerializer
+        from apps.campaigns.contact_guard import validate_message_or_raise_and_flag
         from apps.common.api.v1.services import record_audit_log
+        from django.core.exceptions import ValidationError as DjangoValidationError
 
         inquiry = Inquiry.objects.filter(
             id=pk,
@@ -1014,6 +1016,18 @@ class BusinessInquiryMessagesView(APIView):
         body = request.data.get('body', '').strip()
         if not body:
             return Response({'detail': "Message body cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Enforce server-side anti-disintermediation / contact guard
+        try:
+            validate_message_or_raise_and_flag(
+                sender=request.user,
+                body=body,
+                inquiry=inquiry,
+                portal='BUSINESS_SUITE',
+            )
+        except DjangoValidationError as err:
+            detail = err.message if hasattr(err, 'message') else (err.messages[0] if err.messages else str(err))
+            return Response({'detail': detail, 'code': 'CONTACT_BLOCKED'}, status=status.HTTP_400_BAD_REQUEST)
 
         msg = InquiryMessage.objects.create(
             inquiry=inquiry,
@@ -1624,20 +1638,19 @@ class BusinessAnalyticsView(APIView):
 
 class BusinessMediaUploadView(APIView):
     """
-    Multipart upload endpoint for brand campaign covers, logos, and creative assets.
+    Multipart upload endpoint for brand campaign covers, logos, and feed media assets (up to 150 MB videos / 10 MB images).
     """
     permission_classes = [IsAuthenticated]
 
-    MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB maximum upload limit
-    ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
-    BLOCKED_EXTENSIONS = {'.svg', '.html', '.htm', '.xhtml', '.js', '.exe', '.sh', '.bat', '.php'}
-
     def post(self, request, *args, **kwargs):
-        import os
-        import uuid
-        from django.core.files.storage import default_storage
-        from PIL import Image
-        from apps.common.models import MediaAsset, MediaType
+        """
+        Validate uploaded image or video for the business tenant and persist a tracked MediaAsset.
+
+        :param request: Authenticated HTTP request containing multipart 'file' and optional 'file_type'.
+        :return: 201 Created JSON with asset ID and storage URL, or 400/403 on failure.
+        """
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.common.media_utils import persist_validated_media
 
         if not hasattr(request.user, 'business_profile'):
             return Response({'detail': 'Business profile required.'}, status=status.HTTP_403_FORBIDDEN)
@@ -1647,53 +1660,29 @@ class BusinessMediaUploadView(APIView):
         if not uploaded_file:
             return Response({'detail': "No file provided in 'file' field."}, status=status.HTTP_400_BAD_REQUEST)
 
-        if uploaded_file.size > self.MAX_UPLOAD_SIZE_BYTES:
-            return Response(
-                {'detail': 'File size exceeds maximum allowed limit of 10MB.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        ext = os.path.splitext(uploaded_file.name)[1].lower()
-        if ext in self.BLOCKED_EXTENSIONS or ext not in self.ALLOWED_EXTENSIONS:
-            return Response(
-                {'detail': f'File type "{ext}" is not permitted. Upload JPG, PNG, or WEBP.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        file_type_param = str(request.data.get('file_type', 'COVER')).upper()
+        requested_override = 'AVATAR' if file_type_param == 'LOGO' else file_type_param
 
         try:
-            img = Image.open(uploaded_file)
-            img.verify()
-            uploaded_file.seek(0)
-        except Exception:
-            return Response(
-                {'detail': 'Invalid or corrupted image file.'},
-                status=status.HTTP_400_BAD_REQUEST
+            media_asset = persist_validated_media(
+                user=request.user,
+                uploaded_file=uploaded_file,
+                folder_prefix=f"businesses/{business.id}",
+                requested_file_type=requested_override,
+                request=request,
+                allow_pdf=False,
             )
-
-        file_type_param = str(request.data.get('file_type', 'COVER')).upper()
-        asset_type = MediaType.AVATAR if file_type_param == 'LOGO' else MediaType.COVER
-
-        unique_name = f"businesses/{business.id}/{uuid.uuid4().hex}{ext}"
-        saved_path = default_storage.save(unique_name, uploaded_file)
-        relative_url = default_storage.url(saved_path)
-        full_url = request.build_absolute_uri(relative_url)
-
-        media_asset = MediaAsset.objects.create(
-            uploader=request.user,
-            file_name=uploaded_file.name,
-            file_type=asset_type,
-            file_size_bytes=uploaded_file.size,
-            cdn_url=full_url,
-            mime_type=uploaded_file.content_type or 'image/jpeg'
-        )
+        except DjangoValidationError as err:
+            detail = err.message if hasattr(err, 'message') else (err.messages[0] if err.messages else str(err))
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
 
         if file_type_param == 'LOGO':
-            business.logo_url = full_url
+            business.logo_url = media_asset.cdn_url
             business.save(update_fields=['logo_url'])
 
         return Response({
             'id': str(media_asset.id),
-            'url': full_url,
+            'url': media_asset.cdn_url,
             'file_name': media_asset.file_name,
             'file_type': media_asset.file_type,
             'file_size_bytes': media_asset.file_size_bytes

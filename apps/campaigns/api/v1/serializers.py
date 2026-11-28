@@ -474,3 +474,89 @@ class PublicInquiryCreateSerializer(serializers.Serializer):
     service_id = serializers.CharField(required=False, allow_blank=True)
 
 
+class ChatSafetyAlertSerializer(serializers.ModelSerializer):
+    """Serializer exposing masked chat leakage moderation alerts to Admin portal."""
+    sender_name = serializers.SerializerMethodField()
+    sender_role = serializers.SerializerMethodField()
+    counterparty_name = serializers.SerializerMethodField()
+    campaign_title = serializers.SerializerMethodField()
+
+    class Meta:
+        from apps.campaigns.models import ChatSafetyAlert
+        model = ChatSafetyAlert
+        fields = [
+            'id',
+            'inquiry',
+            'portal',
+            'sender_name',
+            'sender_role',
+            'counterparty_name',
+            'campaign_title',
+            'violations',
+            'masked_snippet',
+            'status',
+            'resolution_note',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_sender_name(self, obj) -> str:
+        """
+        Resolve human-readable display name for the sender triggering the alert.
+
+        :param obj: ChatSafetyAlert instance.
+        :return: Display name or email.
+        """
+        if hasattr(obj.sender, 'creator_profile'):
+            return f"{obj.sender.creator_profile.display_name} (@{obj.sender.creator_profile.handle})"
+        if hasattr(obj.sender, 'business_profile'):
+            return obj.sender.business_profile.company_name
+        return obj.sender.get_full_name() or obj.sender.email
+
+    def get_sender_role(self, obj) -> str:
+        """
+        Determine role label ('Creator' or 'Business') of alert sender.
+
+        :param obj: ChatSafetyAlert instance.
+        :return: Role label string.
+        """
+        if hasattr(obj.sender, 'business_profile'):
+            return 'Business'
+        return 'Creator'
+
+    def get_counterparty_name(self, obj) -> str:
+        """
+        Resolve the counterparty name on the associated inquiry thread.
+
+        :param obj: ChatSafetyAlert instance.
+        :return: Counterparty name or fallback label.
+        """
+        if not obj.inquiry:
+            return 'Direct Thread'
+        if hasattr(obj.sender, 'business_profile') and obj.inquiry.creator:
+            return f"{obj.inquiry.creator.display_name} (@{obj.inquiry.creator.handle})"
+        if obj.inquiry.business:
+            return obj.inquiry.business.company_name
+        return 'Platform Member'
+
+    def get_campaign_title(self, obj) -> str:
+        """
+        Resolve campaign or inquiry subject headline.
+
+        :param obj: ChatSafetyAlert instance.
+        :return: Campaign title or inquiry subject.
+        """
+        if not obj.inquiry:
+            return 'Direct Collaboration'
+        if obj.inquiry.campaign:
+            return obj.inquiry.campaign.title
+        return obj.inquiry.subject
+
+
+class ChatSafetyAlertUpdateSerializer(serializers.Serializer):
+    """Input validation contract for admin resolving a chat safety alert."""
+    status = serializers.ChoiceField(choices=['FLAGGED', 'WARNED', 'DISMISSED', 'RESTRICTED'])
+    resolution_note = serializers.CharField(max_length=500, required=False, allow_blank=True)
+
+
+

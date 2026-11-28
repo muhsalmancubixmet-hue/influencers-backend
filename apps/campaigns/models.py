@@ -517,3 +517,101 @@ class InquiryMessage(BaseModel):
         :return: Sender email and preview.
         """
         return f"Message from {self.sender.email} on {self.inquiry.subject}"
+
+
+class SafetyAlertPortal(models.TextChoices):
+    """Portal origin identifying where an off-platform contact leak attempt occurred."""
+    CREATOR_HUB = 'CREATOR_HUB', 'Creator Hub'
+    BUSINESS_SUITE = 'BUSINESS_SUITE', 'Business Suite'
+
+
+class SafetyAlertStatus(models.TextChoices):
+    """Moderation lifecycle status for flagged chat safety alerts."""
+    FLAGGED = 'FLAGGED', 'Flagged'
+    WARNED = 'WARNED', 'Warned'
+    DISMISSED = 'DISMISSED', 'Dismissed'
+    RESTRICTED = 'RESTRICTED', 'Restricted'
+
+
+class ChatSafetyAlert(BaseModel):
+    """
+    Audit log and moderation alert recorded when a chat participant attempts
+    to share off-platform contact details (phone numbers, emails, UPI IDs, or external chat links).
+    """
+
+    # Parent inquiry thread where the blocked message attempt occurred
+    inquiry = models.ForeignKey(
+        Inquiry,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='safety_alerts',
+        help_text="Inquiry conversation thread associated with the blocked message."
+    )
+
+    # Authenticated user who attempted to transmit off-platform contact data
+    sender = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='chat_safety_alerts',
+        help_text="User account responsible for the blocked contact-sharing attempt."
+    )
+
+    # Source portal identifier (CREATOR_HUB or BUSINESS_SUITE)
+    portal = models.CharField(
+        max_length=25,
+        choices=SafetyAlertPortal.choices,
+        default=SafetyAlertPortal.CREATOR_HUB,
+        db_index=True,
+        help_text="Portal origin where the blocked message was dispatched."
+    )
+
+    # Array of detected policy violation type codes (e.g. ['PHONE_NUMBER', 'UPI_PAYMENT'])
+    violations = models.JSONField(
+        default=list,
+        help_text="List of triggered anti-disintermediation rule codes."
+    )
+
+    # Privacy-masked message excerpt with sensitive digits/handles redacted for admin review
+    masked_snippet = models.CharField(
+        max_length=300,
+        help_text="Masked excerpt showing context without exposing raw PII."
+    )
+
+    # Moderation resolution state managed by platform trust & safety staff
+    status = models.CharField(
+        max_length=20,
+        choices=SafetyAlertStatus.choices,
+        default=SafetyAlertStatus.FLAGGED,
+        db_index=True,
+        help_text="Current moderation review status (flagged, warned, dismissed, restricted)."
+    )
+
+    # Staff member who reviewed or resolved this safety alert
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_safety_alerts',
+        help_text="Admin reviewer who handled the safety alert."
+    )
+
+    # Optional moderator notes documenting the resolution rationale
+    resolution_note = models.TextField(
+        blank=True,
+        help_text="Optional internal staff note documenting moderation action."
+    )
+
+    class Meta:
+        verbose_name = 'Chat Safety Alert'
+        verbose_name_plural = 'Chat Safety Alerts'
+        ordering = ['-created_at']
+
+    def __str__(self) -> str:
+        """
+        String representation of a chat safety alert.
+        
+        :return: Alert status, sender email, and violation codes.
+        """
+        return f"[{self.status}] {self.sender.email} ({', '.join(self.violations)})"

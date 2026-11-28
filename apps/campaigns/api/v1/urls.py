@@ -4,6 +4,8 @@ from apps.campaigns.api.v1.views import (
     AdminCampaignDetailView,
     AdminRequirementListView,
     AdminRequirementDetailView,
+    AdminChatSafetyAlertListView,
+    AdminChatSafetyAlertDetailView,
     CreatorOpportunitiesListView,
     CreatorOpportunityApplyView,
     CreatorInquiryListView,
@@ -34,4 +36,8 @@ urlpatterns = [
     path('admin/campaigns/<uuid:pk>/', AdminCampaignDetailView.as_view(), name='admin_campaigns_detail'),
     path('admin/requirements/', AdminRequirementListView.as_view(), name='admin_requirements_list'),
     path('admin/requirements/<uuid:pk>/', AdminRequirementDetailView.as_view(), name='admin_requirements_detail'),
+
+    # Admin Chat Safety & Contact Leakage Moderation
+    path('admin/safety-alerts/', AdminChatSafetyAlertListView.as_view(), name='admin_safety_alerts_list'),
+    path('admin/safety-alerts/<uuid:pk>/', AdminChatSafetyAlertDetailView.as_view(), name='admin_safety_alerts_detail'),
 ]

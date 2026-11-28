@@ -15,7 +15,8 @@ from apps.campaigns.models import (
     Requirement,
     Inquiry,
     InquiryStatus,
-    CampaignStatus
+    CampaignStatus,
+    ChatSafetyAlert
 )
 from apps.campaigns.api.v1.serializers import (
     CampaignListSerializer,
@@ -27,7 +28,9 @@ from apps.campaigns.api.v1.serializers import (
     InquiryMessageSerializer,
     PublicCampaignListSerializer,
     PublicCampaignDetailSerializer,
-    PublicInquiryCreateSerializer
+    PublicInquiryCreateSerializer,
+    ChatSafetyAlertSerializer,
+    ChatSafetyAlertUpdateSerializer
 )
 from apps.campaigns.api.v1.services import (
     apply_to_campaign,
@@ -139,7 +142,7 @@ class AdminRequirementDetailView(APIView):
             )
         except ValidationError as err:
             detail = err.message if hasattr(err, 'message') else (err.messages[0] if hasattr(err, 'messages') and err.messages else str(err))
-            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': detail, 'code': 'CONTACT_BLOCKED'}, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = RequirementSerializer(req)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -227,7 +230,7 @@ class CreatorOpportunityApplyView(APIView):
             )
         except ValidationError as err:
             detail = err.message if hasattr(err, 'message') else (err.messages[0] if hasattr(err, 'messages') and err.messages else str(err))
-            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': detail, 'code': 'CONTACT_BLOCKED'}, status=status.HTTP_400_BAD_REQUEST)
 
         out_serializer = CampaignBidSerializer(bid)
         return Response(out_serializer.data, status=status.HTTP_201_CREATED)
@@ -299,7 +302,7 @@ class CreatorInquiryMessagesView(APIView):
             )
         except ValidationError as err:
             detail = err.message if hasattr(err, 'message') else (err.messages[0] if hasattr(err, 'messages') and err.messages else str(err))
-            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': detail, 'code': 'CONTACT_BLOCKED'}, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = InquiryMessageSerializer(msg)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -526,4 +529,90 @@ class PublicInquiryCreateView(APIView):
         except ValidationError as e:
             detail = e.message if hasattr(e, 'message') else (e.messages[0] if hasattr(e, 'messages') and e.messages else str(e))
             return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class AdminChatSafetyAlertListView(APIView):
+    """
+    Admin moderation endpoint listing blocked contact-leakage chat safety alerts.
+    Enforces strict RBAC via ModuleChoice.AUDIT_LOGS VIEW access and pagination.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @require_module_access(ModuleChoice.AUDIT_LOGS, 'VIEW')
+    def get(self, request, *args, **kwargs):
+        """
+        Return paginated chat safety alerts filtered optionally by moderation status.
+
+        :param request: Authenticated admin HTTP request.
+        :return: Paginated JSON payload of ChatSafetyAlertSerializer entries.
+        """
+        alerts = ChatSafetyAlert.objects.select_related(
+            'sender',
+            'sender__creator_profile',
+            'sender__business_profile',
+            'inquiry',
+            'inquiry__campaign',
+            'inquiry__business',
+            'inquiry__creator',
+        ).filter(is_deleted=False).order_by('-created_at')
+
+        status_filter = request.query_params.get('status')
+        if status_filter and status_filter.upper() != 'ALL':
+            alerts = alerts.filter(status=status_filter.upper())
+
+        paginator = PageNumberPagination()
+        paginator.page_size = 20
+        paginator.max_page_size = 100
+        page = paginator.paginate_queryset(alerts, request)
+        serializer = ChatSafetyAlertSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class AdminChatSafetyAlertDetailView(APIView):
+    """
+    Admin endpoint for moderating or resolving a specific chat safety alert.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @require_module_access(ModuleChoice.AUDIT_LOGS, 'MANAGE')
+    def patch(self, request, pk, *args, **kwargs):
+        """
+        Update moderation status on a chat safety alert and record an audit log.
+
+        :param request: Authenticated admin HTTP request containing 'status'.
+        :param pk: UUID of the target ChatSafetyAlert.
+        :return: Updated serialized alert JSON.
+        """
+        from apps.common.api.v1.services import record_audit_log
+
+        try:
+            alert = ChatSafetyAlert.objects.select_related(
+                'sender', 'inquiry'
+            ).get(id=pk, is_deleted=False)
+        except (ChatSafetyAlert.DoesNotExist, ValueError, ValidationError):
+            return Response({'detail': 'Safety alert not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = ChatSafetyAlertUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        new_status = serializer.validated_data['status']
+        note = serializer.validated_data.get('resolution_note', '')
+
+        alert.status = new_status
+        alert.reviewed_by = request.user
+        if note:
+            alert.resolution_note = note
+        alert.save(update_fields=['status', 'reviewed_by', 'resolution_note', 'updated_at'])
+
+        record_audit_log(
+            admin=request.user,
+            action='MODERATE_CHAT_SAFETY_ALERT',
+            entity='ChatSafetyAlert',
+            entity_id=str(alert.id),
+            result='SUCCESS',
+            reason=f"Safety alert updated to {new_status}",
+        )
+
+        return Response(ChatSafetyAlertSerializer(alert).data, status=status.HTTP_200_OK)
+
 

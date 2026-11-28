@@ -69,7 +69,17 @@ def persist_inquiry_message(inquiry_id: str, user, body: str, attachment_url: st
     """
     from apps.campaigns.models import Inquiry, InquiryMessage
 
+    # Enforce server-side anti-disintermediation contact guard before persistence
+    from django.core.exceptions import ValidationError
+    from apps.campaigns.contact_guard import validate_message_or_raise_and_flag
+
     inquiry = Inquiry.objects.get(id=inquiry_id)
+    validate_message_or_raise_and_flag(
+        sender=user,
+        body=body.strip(),
+        inquiry=inquiry,
+    )
+
     msg = InquiryMessage.objects.create(
         inquiry=inquiry,
         sender=user,
@@ -226,13 +236,23 @@ class InquiryChatConsumer(AsyncJsonWebsocketConsumer):
                 await self.send_json({'error': 'Message body or attachment required.'})
                 return
 
-            # Save message to database
-            message_data = await persist_inquiry_message(
-                inquiry_id=self.inquiry_id,
-                user=self.user,
-                body=body,
-                attachment_url=attachment_url
-            )
+            # Save message to database (enforcing contact leakage guard)
+            from django.core.exceptions import ValidationError
+            try:
+                message_data = await persist_inquiry_message(
+                    inquiry_id=self.inquiry_id,
+                    user=self.user,
+                    body=body,
+                    attachment_url=attachment_url
+                )
+            except ValidationError as err:
+                reason = err.message if hasattr(err, 'message') else (err.messages[0] if err.messages else str(err))
+                await self.send_json({
+                    'type': 'error',
+                    'code': 'CONTACT_BLOCKED',
+                    'detail': reason,
+                })
+                return
 
             # Broadcast to channel group
             await self.channel_layer.group_send(

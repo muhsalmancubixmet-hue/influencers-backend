@@ -22,6 +22,7 @@ class BusinessProfileSerializer(serializers.ModelSerializer):
             'id',
             'email',
             'company_name',
+            'handle',
             'business_type',
             'hq_location',
             'hq_location_details',
@@ -37,6 +38,29 @@ class BusinessProfileSerializer(serializers.ModelSerializer):
             'created_at'
         ]
         read_only_fields = ['id', 'email', 'created_at']
+
+    def validate_handle(self, value: str) -> str:
+        """
+        Validate format and case-insensitive uniqueness of a brand @handle.
+
+        :param value: Candidate handle submitted by business owner.
+        :return: Normalized lowercase handle string.
+        :raises serializers.ValidationError: If characters are invalid or handle is taken.
+        """
+        import re
+        clean = (value or '').strip().lstrip('@').lower()
+        if not clean:
+            return clean
+        if not re.match(r'^[a-z0-9._-]{3,60}$', clean):
+            raise serializers.ValidationError(
+                'Handle must be 3-60 characters containing only letters, numbers, dots, underscores, or hyphens.'
+            )
+        qs = BusinessProfile.objects.filter(handle__iexact=clean)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('This brand handle is already taken.')
+        return clean
 
 
 class AdminBusinessListSerializer(serializers.ModelSerializer):

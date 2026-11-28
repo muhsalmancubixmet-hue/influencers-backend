@@ -19,7 +19,9 @@ from apps.common.api.v1.views import (
     AdminServiceTypeListCreateView,
     AdminServiceTypeDetailView,
     AdminMediaAssetListView,
-    AdminMediaAssetDetailView
+    AdminMediaAssetDetailView,
+    AiChatReplyView,
+    AiBrandPitchView
 )
 
 urlpatterns = [
@@ -62,4 +64,8 @@ urlpatterns = [
     path('creator/notifications/<uuid:pk>/read/', NotificationMarkReadView.as_view(), name='creator_notifications_mark_read'),
     path('business/notifications/', BusinessNotificationListView.as_view(), name='business_notifications_list'),
     path('business/notifications/<uuid:pk>/read/', NotificationMarkReadView.as_view(), name='business_notifications_mark_read'),
+
+    # Server-Side Google Gemini AI Assistant Proxy
+    path('ai/chat-reply/', AiChatReplyView.as_view(), name='ai_chat_reply'),
+    path('ai/brand-pitch/', AiBrandPitchView.as_view(), name='ai_brand_pitch'),
 ]

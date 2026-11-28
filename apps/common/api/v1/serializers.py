@@ -321,3 +321,28 @@ class MediaAssetSerializer(serializers.ModelSerializer):
             return 0
         return round(obj.file_size_bytes / 1024)
 
+
+class AiChatReplySerializer(serializers.Serializer):
+    """Input validation contract for backend Gemini smart chat reply proxy."""
+    brand_name = serializers.CharField(max_length=150)
+    campaign_name = serializers.CharField(max_length=200, required=False, allow_blank=True, default='')
+    last_brand_message = serializers.CharField(max_length=2000, required=False, allow_blank=True, default='')
+    creator_cue = serializers.CharField(max_length=600, required=False, allow_blank=True, default='')
+    chat_history = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+        max_length=10,
+    )
+
+
+class AiBrandPitchSerializer(serializers.Serializer):
+    """Input validation contract for backend Gemini brand pitch studio proxy."""
+    brand_name = serializers.CharField(max_length=150)
+    industry = serializers.CharField(max_length=120, required=False, default='Lifestyle')
+    creator_niche = serializers.CharField(max_length=150, required=False, default='Content Creator')
+    creator_handle = serializers.CharField(max_length=100, required=False, default='@creator')
+    format = serializers.ChoiceField(choices=['DM', 'EMAIL', 'RATE_CARD'], default='DM')
+    tone = serializers.ChoiceField(choices=['creative', 'roi', 'concise'], default='creative')
+
+

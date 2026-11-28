@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import models
+from django.utils.text import slugify
 
 from apps.common.models import BaseModel
 
@@ -40,6 +41,16 @@ class BusinessProfile(BaseModel):
         max_length=200,
         db_index=True,
         help_text="Commercial trade name of the brand or company."
+    )
+
+    # Public unique handle used for @mentions and /business/@slug showcase URLs
+    handle = models.CharField(
+        max_length=80,
+        unique=True,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Unique URL-safe handle identifying the brand (e.g. 'malabar_gold')."
     )
 
     # Industry classification sector (e.g. 'Hospitality & Dining', 'Fashion & Retail', 'Tech')
@@ -125,6 +136,26 @@ class BusinessProfile(BaseModel):
         verbose_name = 'Business Profile'
         verbose_name_plural = 'Business Profiles'
         ordering = ['-created_at']
+
+    def save(self, *args, **kwargs) -> None:
+        """
+        Persist business profile, auto-generating a unique @handle if absent.
+
+        :param args: Positional save arguments.
+        :param kwargs: Keyword save arguments.
+        :return: None
+        """
+        if not self.handle:
+            base = slugify(self.company_name or 'brand').replace('-', '_')[:60] or 'brand'
+            candidate = base
+            suffix = 1
+            while BusinessProfile.objects.filter(handle__iexact=candidate).exclude(pk=self.pk).exists():
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            self.handle = candidate
+        else:
+            self.handle = self.handle.strip().lstrip('@').lower()
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         """

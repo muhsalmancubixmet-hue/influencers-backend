@@ -420,31 +420,22 @@ class AdminInfluencerDetailView(APIView):
 
 class CreatorMediaUploadView(APIView):
     """
-    Multipart upload endpoint for creator avatar, cover banner, and portfolio assets.
+    Multipart upload endpoint for creator avatar, cover banner, and portfolio/post assets.
+    Supports up to 150 MB videos (unrestricted duration), 10 MB images, and PDF media kits.
     """
     permission_classes = [IsAuthenticated]
 
-    # Security constraints for file uploads per BACKEND_ENGINEERING_RULES Section 5
-    MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB maximum upload limit
-    ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.pdf', '.mp4'}
-    IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
-    BLOCKED_EXTENSIONS = {'.svg', '.html', '.htm', '.xhtml', '.js', '.exe', '.sh', '.bat', '.php'}
-
     def post(self, request, *args, **kwargs):
         """
-        Receive uploaded file, validate size, extension, and image integrity, persist to disk/storage,
-        record MediaAsset, and update profile if applicable.
+        Receive uploaded file, validate size/extension/content via shared media helper,
+        record MediaAsset, and update profile avatar/cover when applicable.
 
         :param request: Authenticated HTTP request containing multipart 'file' and optional 'file_type'.
         :return: JSON response with file URL and MediaAsset metadata, or 400 Bad Request if validation fails.
-        :raises None: Validation failures return formatted Response objects.
         """
-        import os
-        import uuid
-        from django.conf import settings
-        from django.core.files.storage import default_storage
-        from PIL import Image
-        from apps.common.models import MediaAsset, MediaType
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.common.media_utils import persist_validated_media
+        from apps.common.models import MediaType
 
         # Step 1: Validate creator profile ownership and access boundary
         profile = get_creator_profile_or_403(request.user)
@@ -456,94 +447,32 @@ class CreatorMediaUploadView(APIView):
         if not uploaded_file:
             return Response({'detail': "No file provided in 'file' field."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Step 3: Validate file size (10 MB maximum limit)
-        if uploaded_file.size > self.MAX_UPLOAD_SIZE_BYTES:
-            return Response(
-                {'detail': 'File size exceeds maximum allowed limit of 10MB.'},
-                status=status.HTTP_400_BAD_REQUEST
+        file_type_param = str(request.data.get('file_type', 'IMAGE')).upper()
+
+        try:
+            media_asset = persist_validated_media(
+                user=request.user,
+                uploaded_file=uploaded_file,
+                folder_prefix=f"creators/{profile.id}",
+                requested_file_type=file_type_param,
+                request=request,
+                allow_pdf=True,
             )
-
-        # Step 4: Validate extension against whitelist and blocked list (.svg, .html, etc.)
-        ext = os.path.splitext(uploaded_file.name)[1].lower()
-        if ext in self.BLOCKED_EXTENSIONS or ext not in self.ALLOWED_EXTENSIONS:
-            return Response(
-                {'detail': f'File type "{ext}" is not permitted.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # Step 5: For image formats, verify file integrity and structure with Pillow
-        if ext in self.IMAGE_EXTENSIONS:
-            try:
-                img = Image.open(uploaded_file)
-                img.verify()
-                # Reset file read pointer after Pillow verification
-                uploaded_file.seek(0)
-            except Exception:
-                return Response(
-                    {'detail': 'Invalid or corrupted image content.'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-        # Step 6: Magic byte validation for PDF documents (must start with %PDF-)
-        if ext == '.pdf':
-            header = uploaded_file.read(5)
-            uploaded_file.seek(0)
-            if not header.startswith(b'%PDF-'):
-                return Response(
-                    {'detail': 'Invalid or corrupted PDF document.'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-        # Step 7: Magic byte validation for MP4 videos (must contain 'ftyp' in first 12 bytes)
-        if ext == '.mp4':
-            header = uploaded_file.read(12)
-            uploaded_file.seek(0)
-            if b'ftyp' not in header:
-                return Response(
-                    {'detail': 'Invalid or corrupted MP4 video file.'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-        file_type_param = request.data.get('file_type', 'IMAGE').upper()
-        # Map param to MediaType choice
-        type_mapping = {
-            'AVATAR': MediaType.AVATAR,
-            'COVER': MediaType.COVER,
-            'IMAGE': MediaType.IMAGE,
-            'VIDEO': MediaType.VIDEO,
-            'DOCUMENT': MediaType.DOCUMENT,
-        }
-        asset_type = type_mapping.get(file_type_param, MediaType.IMAGE)
-
-        # Generate unique storage filename with server-controlled UUID
-        unique_name = f"creators/{profile.id}/{uuid.uuid4().hex}{ext}"
-        saved_path = default_storage.save(unique_name, uploaded_file)
-        relative_url = default_storage.url(saved_path)
-
-        # Build absolute URL if needed or use relative URL
-        full_url = request.build_absolute_uri(relative_url)
-
-        # Record MediaAsset entity
-        media_asset = MediaAsset.objects.create(
-            uploader=request.user,
-            file_name=uploaded_file.name,
-            file_type=asset_type,
-            file_size_bytes=uploaded_file.size,
-            cdn_url=full_url,
-            mime_type=uploaded_file.content_type or 'application/octet-stream'
-        )
+        except DjangoValidationError as err:
+            detail = err.message if hasattr(err, 'message') else (err.messages[0] if err.messages else str(err))
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
 
         # Automatically update profile photo_url or cover_url if appropriate
-        if asset_type == MediaType.AVATAR or file_type_param == 'AVATAR':
-            profile.photo_url = full_url
+        if media_asset.file_type == MediaType.AVATAR or file_type_param == 'AVATAR':
+            profile.photo_url = media_asset.cdn_url
             profile.save(update_fields=['photo_url'])
-        elif asset_type == MediaType.COVER or file_type_param == 'COVER':
-            profile.cover_url = full_url
+        elif media_asset.file_type == MediaType.COVER or file_type_param == 'COVER':
+            profile.cover_url = media_asset.cdn_url
             profile.save(update_fields=['cover_url'])
 
         return Response({
             'id': str(media_asset.id),
-            'url': full_url,
+            'url': media_asset.cdn_url,
             'file_name': media_asset.file_name,
             'file_type': media_asset.file_type,
             'file_size_bytes': media_asset.file_size_bytes

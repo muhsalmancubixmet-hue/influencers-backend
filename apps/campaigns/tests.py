@@ -431,3 +431,134 @@ class CampaignApplicationCounterTests(TestCase):
         self.assertEqual(self.campaign.applications_count, 2)
 
 
+class ChatContactGuardSecurityTests(TestCase):
+    """
+    Regression tests verifying server-side anti-disintermediation contact guard
+    across Creator REST, Business REST, WebSocket consumers, and Admin moderation endpoints.
+    """
+
+    def setUp(self) -> None:
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        from apps.accounts.models import UserRole
+        from apps.creators.models import CreatorProfile
+        from apps.businesses.models import BusinessProfile
+        from apps.campaigns.models import Inquiry
+
+        User = get_user_model()
+        self.client = APIClient()
+
+        self.creator_user = User.objects.create_user(
+            username='guard_creator',
+            email='guard.creator@example.com',
+            password='SecurePassword123!',
+            role=UserRole.CREATOR,
+            is_active=True,
+        )
+        self.creator = CreatorProfile.objects.create(
+            user=self.creator_user,
+            handle='guardcreator',
+            display_name='Guard Creator',
+        )
+
+        self.business_user = User.objects.create_user(
+            username='guard_business',
+            email='guard.brand@example.com',
+            password='SecurePassword123!',
+            role=UserRole.BUSINESS,
+            is_active=True,
+        )
+        self.business = BusinessProfile.objects.create(
+            user=self.business_user,
+            company_name='Guard Brand Co',
+        )
+
+        self.admin_user = User.objects.create_superuser(
+            username='guard_admin',
+            email='guard.admin@influencers.com',
+            password='AdminPassword#2026!',
+        )
+
+        self.inquiry = Inquiry.objects.create(
+            business=self.business,
+            creator=self.creator,
+            subject='Onam Campaign Inquiry',
+            budget_cents=2500000,
+        )
+
+    def test_phone_email_upi_blocked_and_masked_in_creator_rest(self) -> None:
+        """Phone numbers, obfuscated digits, and UPI handles must be blocked with 400 and flagged."""
+        from apps.campaigns.models import ChatSafetyAlert, InquiryMessage
+
+        self.client.force_authenticate(user=self.creator_user)
+        url = f"/api/v1/creator/inquiries/{self.inquiry.id}/messages/"
+
+        res_phone = self.client.post(url, {'body': 'Call me on +91 9876543210 asap'}, format='json')
+        self.assertEqual(res_phone.status_code, 400)
+        self.assertEqual(res_phone.data.get('code'), 'CONTACT_BLOCKED')
+
+        res_obf = self.client.post(url, {'body': 'nine eight seven six five four three two one zero'}, format='json')
+        self.assertEqual(res_obf.status_code, 400)
+
+        res_upi = self.client.post(url, {'body': 'Pay me on creator@okicici directly'}, format='json')
+        self.assertEqual(res_upi.status_code, 400)
+
+        self.assertEqual(InquiryMessage.objects.filter(inquiry=self.inquiry).count(), 0)
+        alerts = ChatSafetyAlert.objects.filter(inquiry=self.inquiry)
+        self.assertEqual(alerts.count(), 3)
+        for alert in alerts:
+            self.assertNotIn('9876543210', alert.masked_snippet)
+
+    def test_business_rest_and_websocket_block_phone_and_allow_clean_budget(self) -> None:
+        """Business REST and WebSocket persist helper must enforce guard while allowing normal budgets."""
+        from asgiref.sync import async_to_sync
+        from django.core.exceptions import ValidationError
+        from apps.campaigns.consumers import persist_inquiry_message
+
+        self.client.force_authenticate(user=self.business_user)
+        biz_url = f"/api/v1/business/inquiries/{self.inquiry.id}/messages/"
+
+        res_block = self.client.post(biz_url, {'body': 'Ping me on wa.me/919876543210'}, format='json')
+        self.assertEqual(res_block.status_code, 400)
+
+        res_ok = self.client.post(biz_url, {'body': 'Our budget is ₹25,000 for 2 reels.'}, format='json')
+        self.assertEqual(res_ok.status_code, 201)
+
+        with self.assertRaises(ValidationError):
+            async_to_sync(persist_inquiry_message)(
+                str(self.inquiry.id),
+                self.creator_user,
+                body='My number is 98765 43210',
+            )
+
+    def test_admin_safety_alerts_rbac_and_moderation(self) -> None:
+        """Non-staff users are denied (403); admins can list and resolve safety alerts."""
+        from apps.campaigns.models import ChatSafetyAlert
+
+        alert = ChatSafetyAlert.objects.create(
+            inquiry=self.inquiry,
+            sender=self.creator_user,
+            portal='CREATOR_HUB',
+            violations=['PHONE_NUMBER'],
+            masked_snippet='Call me on ****',
+        )
+
+        self.client.force_authenticate(user=self.creator_user)
+        self.assertEqual(self.client.get('/api/v1/admin/safety-alerts/').status_code, 403)
+
+        self.client.force_authenticate(user=self.admin_user)
+        res_list = self.client.get('/api/v1/admin/safety-alerts/')
+        self.assertEqual(res_list.status_code, 200)
+        self.assertGreaterEqual(res_list.data['count'], 1)
+
+        res_patch = self.client.patch(
+            f"/api/v1/admin/safety-alerts/{alert.id}/",
+            {'status': 'WARNED', 'resolution_note': 'First formal warning issued'},
+            format='json',
+        )
+        self.assertEqual(res_patch.status_code, 200)
+        alert.refresh_from_db()
+        self.assertEqual(alert.status, 'WARNED')
+
+
+

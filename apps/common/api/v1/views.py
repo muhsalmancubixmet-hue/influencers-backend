@@ -849,3 +849,79 @@ class AdminMediaAssetDetailView(APIView):
 
         return Response({'status': 'deleted', 'id': str(pk)}, status=status.HTTP_200_OK)
 
+
+class AiChatReplyView(APIView):
+    """
+    Server-side Google Gemini AI chat reply proxy endpoint.
+    Enforces JWT auth, scoped throttling, and server-side subscription quotas.
+    """
+    permission_classes = [IsAuthenticated]
+    throttle_scope = 'ai'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Generate a polished, context-aware reply to a brand message.
+
+        :param request: Authenticated HTTP request matching AiChatReplySerializer.
+        :return: JSON payload containing 'text', 'provider', 'is_pro', and 'remaining_credits'.
+        """
+        from django.core.exceptions import PermissionDenied
+        from apps.common.api.v1.serializers import AiChatReplySerializer
+        from apps.common.api.v1.ai_service import generate_chat_reply_service
+
+        serializer = AiChatReplySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        v = serializer.validated_data
+
+        try:
+            result = generate_chat_reply_service(
+                user=request.user,
+                brand_name=v['brand_name'],
+                campaign_name=v.get('campaign_name', ''),
+                last_brand_message=v.get('last_brand_message', ''),
+                creator_cue=v.get('creator_cue', ''),
+                chat_history=v.get('chat_history', []),
+            )
+            return Response(result, status=status.HTTP_200_OK)
+        except PermissionDenied as err:
+            return Response({'detail': str(err), 'code': 'AI_QUOTA_EXCEEDED'}, status=status.HTTP_402_PAYMENT_REQUIRED)
+
+
+class AiBrandPitchView(APIView):
+    """
+    Server-side Google Gemini AI brand pitch generator endpoint.
+    Enforces JWT auth, scoped throttling, and server-side subscription quotas.
+    """
+    permission_classes = [IsAuthenticated]
+    throttle_scope = 'ai'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Generate a tailored brand pitch (DM, Email, or Rate Card).
+
+        :param request: Authenticated HTTP request matching AiBrandPitchSerializer.
+        :return: JSON payload containing 'text', 'provider', 'is_pro', and 'remaining_credits'.
+        """
+        from django.core.exceptions import PermissionDenied
+        from apps.common.api.v1.serializers import AiBrandPitchSerializer
+        from apps.common.api.v1.ai_service import generate_brand_pitch_service
+
+        serializer = AiBrandPitchSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        v = serializer.validated_data
+
+        try:
+            result = generate_brand_pitch_service(
+                user=request.user,
+                brand_name=v['brand_name'],
+                industry=v['industry'],
+                creator_niche=v['creator_niche'],
+                creator_handle=v['creator_handle'],
+                pitch_format=v['format'],
+                tone=v['tone'],
+            )
+            return Response(result, status=status.HTTP_200_OK)
+        except PermissionDenied as err:
+            return Response({'detail': str(err), 'code': 'AI_QUOTA_EXCEEDED'}, status=status.HTTP_402_PAYMENT_REQUIRED)
+
+
