@@ -573,3 +573,296 @@ def revoke_creator_registration(token: str) -> dict:
         'status': 'revoked',
         'detail': 'Account registration has been successfully revoked and cancelled.'
     }
+
+
+PASSWORD_RESET_EXPIRY_MINUTES = 15
+PASSWORD_RESET_COOLDOWN_SECONDS = 60
+
+
+def _hash_reset_token(raw_token: str) -> str:
+    """
+    Compute deterministic SHA-256 hex digest for a raw URL-safe reset token.
+
+    :param raw_token: Plaintext URL-safe secret transmitted in email link.
+    :return: Lowercase 64-character SHA-256 hex digest string.
+    """
+    import hashlib
+    return hashlib.sha256((raw_token or '').strip().encode('utf-8')).hexdigest()
+
+
+def _resolve_reset_portal_base_url(user: User, frontend_base_url: str = '') -> str:
+    """
+    Determine a trusted frontend origin for password reset deep links using CORS whitelist checks.
+
+    :param user: Target User instance whose portal URL serves as default fallback.
+    :param frontend_base_url: Client-supplied Origin/Referer URL validated strictly against whitelist.
+    :return: Origin-safe base URL string with no trailing slash.
+    """
+    from django.conf import settings
+    from apps.common.ws_auth import is_origin_allowed
+
+    if frontend_base_url and is_origin_allowed(frontend_base_url):
+        return frontend_base_url.strip().rstrip('/')
+    if user.role == UserRole.BUSINESS:
+        return getattr(settings, 'BUSINESS_PORTAL_URL', 'http://localhost:8083').rstrip('/')
+    if user.role in (UserRole.STAFF, UserRole.SUPER_ADMIN):
+        return getattr(settings, 'ADMIN_PORTAL_URL', 'http://localhost:8081').rstrip('/')
+    return getattr(settings, 'CREATOR_HUB_URL', 'http://localhost:8080').rstrip('/')
+
+
+def _resolve_user_display_name(user: User) -> str:
+    """
+    Resolve human-friendly display name across Creator, Business, and Staff profiles.
+
+    :param user: User entity.
+    :return: Best available display name or empty string.
+    """
+    if user.role == UserRole.CREATOR and hasattr(user, 'creator_profile'):
+        return user.creator_profile.display_name or user.creator_profile.handle or ''
+    if user.role == UserRole.BUSINESS and hasattr(user, 'business_profile'):
+        return user.business_profile.company_name or ''
+    return f"{user.first_name} {user.last_name}".strip()
+
+
+def request_password_reset(
+    *,
+    email: str,
+    frontend_base_url: str = '',
+    requested_ip: Optional[str] = None,
+    request=None
+) -> dict:
+    """
+    Generate a single-use SHA-256-hashed password reset token and dispatch an email link.
+
+    Enforces strict anti-user-enumeration (identical generic response regardless of account
+    existence) and 60-second per-account resend throttling.
+
+    :param email: Submitted account email address.
+    :param frontend_base_url: Request origin validated against CORS whitelist for portal routing.
+    :param requested_ip: Optional client IP recorded for forensic auditability.
+    :param request: Optional DRF request for forensic AuditLog context.
+    :return: Generic confirmation dictionary preventing account enumeration.
+    """
+    import secrets
+    from django.conf import settings
+    from apps.accounts.models import PasswordResetToken
+    from apps.accounts.tasks import send_password_reset_email_task
+    from apps.common.api.v1.services import record_audit_log
+
+    generic_response = {
+        'detail': 'If an active account exists for this email address, a password reset link has been sent.'
+    }
+    clean_email = (email or '').strip().lower()
+    if not clean_email:
+        return generic_response
+
+    # Step 1: Lookup active non-deleted account silently (never leak existence to caller)
+    user = User.objects.filter(
+        email__iexact=clean_email,
+        is_active=True,
+        is_deleted=False,
+    ).first()
+    if not user:
+        return generic_response
+
+    # Step 2: Prevent spam flooding via 60s per-account cooldown check
+    recent_cutoff = timezone.now() - timedelta(seconds=PASSWORD_RESET_COOLDOWN_SECONDS)
+    if PasswordResetToken.objects.filter(
+        user=user,
+        is_deleted=False,
+        used_at__isnull=True,
+        created_at__gte=recent_cutoff,
+    ).exists():
+        return generic_response
+
+    # Step 3: Atomically invalidate prior unused tokens and store hashed single-use secret
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_reset_token(raw_token)
+    expires_at = timezone.now() + timedelta(minutes=PASSWORD_RESET_EXPIRY_MINUTES)
+
+    with transaction.atomic():
+        PasswordResetToken.objects.filter(
+            user=user,
+            is_deleted=False,
+            used_at__isnull=True,
+        ).update(is_deleted=True)
+
+        reset_obj = PasswordResetToken.objects.create(
+            user=user,
+            token_hash=token_hash,
+            expires_at=expires_at,
+            requested_ip=requested_ip,
+        )
+
+        record_audit_log(
+            admin=user,
+            action='REQUEST_PASSWORD_RESET',
+            entity='PasswordResetToken',
+            entity_id=str(reset_obj.id),
+            request=request,
+            reason=f"Password reset requested for {user.email}",
+        )
+
+    # Step 4: Dispatch async reset email containing raw one-time token over origin-validated link
+    portal_base = _resolve_reset_portal_base_url(user, frontend_base_url)
+    reset_url = f"{portal_base}/reset-password?token={raw_token}"
+    display_name = _resolve_user_display_name(user)
+
+    if getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+        send_password_reset_email_task.apply(args=[
+            user.email,
+            reset_url,
+            PASSWORD_RESET_EXPIRY_MINUTES,
+            display_name,
+        ])
+    else:
+        try:
+            send_password_reset_email_task.delay(
+                user.email,
+                reset_url,
+                PASSWORD_RESET_EXPIRY_MINUTES,
+                display_name,
+            )
+        except Exception:
+            send_password_reset_email_task.apply(args=[
+                user.email,
+                reset_url,
+                PASSWORD_RESET_EXPIRY_MINUTES,
+                display_name,
+            ])
+
+    return generic_response
+
+
+def validate_password_reset_token(*, token: str) -> dict:
+    """
+    Verify whether a presented password reset token is active, unused, and unexpired.
+
+    :param token: Plaintext URL-safe token from password reset query string.
+    :return: Dictionary indicating token validity without exposing user PII.
+    :raises ValidationError: When token format is invalid, expired, revoked, or already redeemed.
+    """
+    from apps.accounts.models import PasswordResetToken
+
+    clean_token = (token or '').strip()
+    if len(clean_token) < 16:
+        raise ValidationError("Invalid or incomplete password reset link.")
+
+    token_hash = _hash_reset_token(clean_token)
+    reset_obj = PasswordResetToken.objects.select_related('user').filter(
+        token_hash=token_hash,
+        is_deleted=False,
+    ).first()
+
+    if not reset_obj or not reset_obj.is_usable():
+        raise ValidationError("This password reset link is invalid or has expired. Please request a new one.")
+
+    if not reset_obj.user.is_active or reset_obj.user.is_deleted:
+        raise ValidationError("This account is inactive and cannot reset its password.")
+
+    return {
+        'valid': True,
+        'detail': 'Reset token is valid.',
+    }
+
+
+@transaction.atomic
+def confirm_password_reset(
+    *,
+    token: str,
+    new_password: str,
+    request=None
+) -> dict:
+    """
+    Redeem a single-use reset token atomically, enforce Django password policy,
+    update credentials, revoke existing JWT refresh tokens, and dispatch security alert.
+
+    :param token: Plaintext URL-safe secret from password reset link.
+    :param new_password: New user-chosen password validated by Django password validators.
+    :param request: Optional DRF request for audit IP/User-Agent metadata.
+    :return: Confirmation dictionary with success message.
+    :raises ValidationError: If token is invalid/expired/used or password fails complexity rules.
+    """
+    from django.conf import settings
+    from django.contrib.auth.password_validation import validate_password
+    from apps.accounts.models import PasswordResetToken
+    from apps.accounts.tasks import send_password_changed_email_task
+    from apps.common.api.v1.services import record_audit_log
+    from apps.common.ws_auth import get_request_origin
+
+    clean_token = (token or '').strip()
+    if len(clean_token) < 16:
+        raise ValidationError("Invalid or incomplete password reset link.")
+
+    # Step 1: Acquire row lock on reset token to guarantee single-use redemption under concurrency
+    token_hash = _hash_reset_token(clean_token)
+    reset_obj = PasswordResetToken.objects.select_for_update().select_related('user').filter(
+        token_hash=token_hash,
+        is_deleted=False,
+    ).first()
+
+    if not reset_obj or not reset_obj.is_usable():
+        raise ValidationError("This password reset link is invalid or has expired. Please request a new one.")
+
+    user = reset_obj.user
+    if not user.is_active or user.is_deleted:
+        raise ValidationError("This account is inactive and cannot reset its password.")
+
+    # Step 2: Enforce full Django password validation policy with user similarity checks
+    try:
+        validate_password(new_password, user=user)
+    except ValidationError as exc:
+        raise ValidationError(" ".join(exc.messages) if hasattr(exc, 'messages') else str(exc))
+
+    # Step 3: Persist new password hash and mark token as redeemed + revoke other open tokens
+    user.set_password(new_password)
+    user.save(update_fields=['password', 'updated_at'])
+
+    now = timezone.now()
+    reset_obj.used_at = now
+    reset_obj.save(update_fields=['used_at', 'updated_at'])
+    PasswordResetToken.objects.filter(
+        user=user,
+        is_deleted=False,
+        used_at__isnull=True,
+    ).exclude(id=reset_obj.id).update(is_deleted=True)
+
+    # Step 4: Blacklist outstanding SimpleJWT refresh tokens if token_blacklist app is active
+    try:
+        from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
+        for outstanding in OutstandingToken.objects.filter(user=user):
+            BlacklistedToken.objects.get_or_create(token=outstanding)
+    except Exception:
+        pass
+
+    record_audit_log(
+        admin=user,
+        action='RESET_PASSWORD_SUCCESS',
+        entity='User',
+        entity_id=str(user.id),
+        request=request,
+        result='SUCCESS',
+        reason="User completed single-use email password reset.",
+    )
+
+    # Step 5: Notify account owner after commit that password was changed
+    origin = get_request_origin(request) if request else ''
+    login_url = f"{_resolve_reset_portal_base_url(user, origin)}/login"
+    display_name = _resolve_user_display_name(user)
+    user_email = user.email
+
+    def _send_alert():
+        if getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+            send_password_changed_email_task.apply(args=[user_email, login_url, display_name])
+        else:
+            try:
+                send_password_changed_email_task.delay(user_email, login_url, display_name)
+            except Exception:
+                send_password_changed_email_task.apply(args=[user_email, login_url, display_name])
+
+    transaction.on_commit(_send_alert)
+
+    return {
+        'detail': 'Your password has been reset successfully. You can now sign in with your new password.'
+    }
+

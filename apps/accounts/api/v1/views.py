@@ -537,3 +537,110 @@ class AccountDeleteView(APIView):
         return Response({'detail': 'Account permanently deleted and deactivated.'}, status=status.HTTP_200_OK)
 
 
+class PasswordResetRequestView(APIView):
+    """
+    Public password reset link request endpoint supporting Creator, Business, and Staff accounts.
+    AllowAny justified for unauthenticated account recovery; strictly rate-limited via 'auth' throttle scope
+    and returns anti-enumeration responses.
+    """
+
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'auth'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Initiate password reset workflow and dispatch single-use hashed token email.
+
+        :param request: Public HTTP POST containing user email address.
+        :return: 200 OK generic confirmation dictionary (never leaks account existence).
+        """
+        from apps.accounts.api.v1.serializers import PasswordResetRequestSerializer
+        from apps.accounts.api.v1.services import request_password_reset
+        from apps.common.ws_auth import get_request_origin
+
+        serializer = PasswordResetRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        client_ip = request.META.get('REMOTE_ADDR')
+
+        result = request_password_reset(
+            email=serializer.validated_data['email'],
+            frontend_base_url=get_request_origin(request),
+            requested_ip=client_ip or None,
+            request=request,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class PasswordResetVerifyView(APIView):
+    """
+    Public token pre-check endpoint validating whether a password reset URL is still usable.
+    AllowAny justified so /reset-password UI renders valid vs expired states before user enters password;
+    throttled via 'anon' scope so page reloads do not exhaust login/reset 'auth' budget.
+    """
+
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'anon'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Validate password reset token expiration and redemption state.
+
+        :param request: Public HTTP POST containing reset token string.
+        :return: 200 OK if usable, or 400 Bad Request if expired/used/invalid.
+        """
+        from apps.accounts.api.v1.serializers import PasswordResetTokenVerifySerializer
+        from apps.accounts.api.v1.services import validate_password_reset_token
+
+        serializer = PasswordResetTokenVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = validate_password_reset_token(token=serializer.validated_data['token'])
+        except ValidationError as err:
+            err_msg = " ".join(err.messages) if hasattr(err, 'messages') else (err.message if hasattr(err, 'message') else str(err))
+            return Response({'detail': err_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class PasswordResetConfirmView(APIView):
+    """
+    Public single-use password reset completion endpoint.
+    AllowAny justified for unauthenticated recovery using short-lived SHA-256 hashed tokens;
+    protected by ScopedRateThrottle ('auth') and atomic single-use token locking.
+    """
+
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'auth'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Validate single-use reset token, enforce password validators, and update password.
+
+        :param request: Public HTTP POST containing token and new_password.
+        :return: 200 OK on reset success or 400 Bad Request on validation/token failure.
+        """
+        from apps.accounts.api.v1.serializers import PasswordResetConfirmSerializer
+        from apps.accounts.api.v1.services import confirm_password_reset
+
+        serializer = PasswordResetConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = confirm_password_reset(
+                token=serializer.validated_data['token'],
+                new_password=serializer.validated_data['new_password'],
+                request=request,
+            )
+        except ValidationError as err:
+            err_msg = " ".join(err.messages) if hasattr(err, 'messages') else (err.message if hasattr(err, 'message') else str(err))
+            return Response({'detail': err_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+
+

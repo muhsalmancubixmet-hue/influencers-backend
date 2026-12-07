@@ -5,7 +5,8 @@ from apps.accounts.models import (
     StaffProfile,
     RoleTemplate,
     RolePermission,
-    StaffInvitation
+    StaffInvitation,
+    PasswordResetToken
 )
 
 
@@ -64,3 +65,12 @@ class StaffInvitationAdmin(admin.ModelAdmin):
     list_filter = ('is_accepted', 'role_template')
     search_fields = ('email', 'role_template__name', 'invited_by__email')
     readonly_fields = ('token', 'created_at', 'updated_at')
+
+
+@admin.register(PasswordResetToken)
+class PasswordResetTokenAdmin(admin.ModelAdmin):
+    """Audit inspection view for single-use password reset tokens (never exposes plaintext tokens)."""
+    list_display = ('user', 'expires_at', 'used_at', 'requested_ip', 'is_deleted', 'created_at')
+    list_filter = ('is_deleted', 'used_at')
+    search_fields = ('user__email', 'requested_ip')
+    readonly_fields = ('token_hash', 'expires_at', 'used_at', 'requested_ip', 'created_at', 'updated_at')

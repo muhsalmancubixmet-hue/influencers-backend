@@ -509,5 +509,172 @@ class EmailVerificationPortalResolutionTests(TestCase):
         self.assertNotIn("http://localhost:8080/verify-email", sent_email.body)
 
 
+class PasswordResetSecurityWorkflowTests(TestCase):
+    """
+    Security & workflow regression tests for self-service password reset:
+    anti-enumeration, SHA-256 token hashing, 60s cooldown, origin whitelisting,
+    password validator enforcement, single-use atomic replay defense, and AuditLog.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        from apps.creators.models import CreatorProfile, ProfileStatus
+
+        cache.clear()
+        self.client = APIClient()
+        self.old_password = 'OldStrongPassword#2026!'
+        self.user = User.objects.create_user(
+            username='creator@example.com',
+            email='creator@example.com',
+            password=self.old_password,
+            role='CREATOR',
+            is_active=True,
+        )
+        CreatorProfile.objects.create(
+            user=self.user,
+            handle='maya.creates',
+            display_name='Maya Creates',
+            status=ProfileStatus.ACTIVE,
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_forgot_password_anti_enumeration_and_hashed_token_lifecycle(self):
+        """
+        Forgot endpoint must return identical 200 OK for unknown emails, store only SHA-256 hashes,
+        block untrusted Origin poisoning, verify tokens, reset password once, and prevent replay.
+        """
+        import re
+        from django.core import mail
+        from apps.accounts.models import PasswordResetToken
+        from apps.common.models import AuditLog
+
+        mail.outbox.clear()
+
+        # Unknown email returns generic 200 without creating tokens or sending email
+        unknown_res = self.client.post(
+            '/api/v1/auth/password/forgot/',
+            {'email': 'nobody@example.com'},
+            format='json',
+        )
+        self.assertEqual(unknown_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(PasswordResetToken.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
+
+        # Untrusted HTTP_ORIGIN must NOT appear in email link
+        evil_origin = 'https://evil-phishing.example.com'
+        with override_settings(
+            CREATOR_HUB_URL='http://localhost:8080',
+            CELERY_TASK_ALWAYS_EAGER=True,
+        ):
+            good_res = self.client.post(
+                '/api/v1/auth/password/forgot/',
+                {'email': 'creator@example.com'},
+                HTTP_ORIGIN=evil_origin,
+                format='json',
+            )
+            self.assertEqual(good_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(good_res.data['detail'], unknown_res.data['detail'])
+
+            # Cooldown: immediate repeat within 60s returns 200 without duplicating token
+            repeat_res = self.client.post(
+                '/api/v1/auth/password/forgot/',
+                {'email': 'creator@example.com'},
+                format='json',
+            )
+            self.assertEqual(repeat_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(PasswordResetToken.objects.filter(user=self.user, is_deleted=False).count(), 1)
+
+        self.assertEqual(len(mail.outbox), 1)
+        body = mail.outbox[0].body
+        self.assertNotIn(evil_origin, body)
+        self.assertIn('http://localhost:8080/reset-password?token=', body)
+
+        match = re.search(r'token=([A-Za-z0-9_\-]+)', body)
+        self.assertIsNotNone(match)
+        raw_token = match.group(1)
+
+        # Raw token must NEVER be stored plaintext in DB
+        token_row = PasswordResetToken.objects.get(user=self.user, is_deleted=False)
+        self.assertNotEqual(token_row.token_hash, raw_token)
+        self.assertEqual(len(token_row.token_hash), 64)
+
+        # Verify endpoint accepts active token and rejects tampered token
+        ok_verify = self.client.post(
+            '/api/v1/auth/password/reset/verify/',
+            {'token': raw_token},
+            format='json',
+        )
+        self.assertEqual(ok_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(ok_verify.data['valid'])
+
+        bad_verify = self.client.post(
+            '/api/v1/auth/password/reset/verify/',
+            {'token': raw_token + 'tampered'},
+            format='json',
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Reset throttle window between recovery request phase and reset redemption phase
+        from django.core.cache import cache
+        cache.clear()
+
+        # Reset rejects common weak password
+        weak_res = self.client.post(
+            '/api/v1/auth/password/reset/',
+            {'token': raw_token, 'new_password': 'password123'},
+            format='json',
+        )
+        self.assertEqual(weak_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid reset updates password, burns single-use token, logs audit, and emails alert
+        mail.outbox.clear()
+        new_password = 'NewBrandSecure#Password99!'
+        with self.captureOnCommitCallbacks(execute=True):
+            with override_settings(CELERY_TASK_ALWAYS_EAGER=True):
+                reset_res = self.client.post(
+                    '/api/v1/auth/password/reset/',
+                    {'token': raw_token, 'new_password': new_password},
+                    format='json',
+                )
+        self.assertEqual(reset_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('updated', mail.outbox[0].body.lower())
+
+        # Token replay must fail closed
+        replay_res = self.client.post(
+            '/api/v1/auth/password/reset/',
+            {'token': raw_token, 'new_password': 'AnotherPassword#2026!'},
+            format='json',
+        )
+        self.assertEqual(replay_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Reset throttle window before verifying new credentials via login endpoint
+        cache.clear()
+
+        # Old password rejected, new password succeeds at JWT login
+        old_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator@example.com', 'password': self.old_password},
+            format='json',
+        )
+        self.assertEqual(old_login.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        new_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator@example.com', 'password': new_password},
+            format='json',
+        )
+        self.assertEqual(new_login.status_code, status.HTTP_200_OK)
+        self.assertIn('access', new_login.data)
+
+        self.assertTrue(
+            AuditLog.objects.filter(action='RESET_PASSWORD_SUCCESS', entity_id=str(self.user.id)).exists()
+        )
+
+
+
 
 

@@ -13,6 +13,9 @@ from apps.accounts.api.v1.views import (
     EmailVerificationView,
     RevokeRegistrationView,
     PasswordChangeView,
+    PasswordResetRequestView,
+    PasswordResetVerifyView,
+    PasswordResetConfirmView,
     MfaToggleView,
     AccountDeleteView
 )
@@ -25,6 +28,9 @@ urlpatterns = [
     path('auth/verify-email/', EmailVerificationView.as_view(), name='auth_verify_email'),
     path('auth/revoke-registration/', RevokeRegistrationView.as_view(), name='auth_revoke_registration'),
     path('auth/password/change/', PasswordChangeView.as_view(), name='auth_password_change'),
+    path('auth/password/forgot/', PasswordResetRequestView.as_view(), name='auth_password_forgot'),
+    path('auth/password/reset/verify/', PasswordResetVerifyView.as_view(), name='auth_password_reset_verify'),
+    path('auth/password/reset/', PasswordResetConfirmView.as_view(), name='auth_password_reset'),
     path('auth/mfa/toggle/', MfaToggleView.as_view(), name='auth_mfa_toggle'),
     path('auth/account/delete/', AccountDeleteView.as_view(), name='auth_account_delete'),
     path('auth/staff/invite/accept/', StaffInviteAcceptView.as_view(), name='auth_staff_invite_accept'),

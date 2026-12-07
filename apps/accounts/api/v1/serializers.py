@@ -413,3 +413,60 @@ class AccountDeleteSerializer(serializers.Serializer):
         return value
 
 
+class PasswordResetRequestSerializer(serializers.Serializer):
+    """Payload contract for requesting a single-use password reset email link."""
+
+    email = serializers.EmailField(
+        required=True,
+        help_text="Registered email address associated with the Creator, Business, or Staff account."
+    )
+
+
+class PasswordResetTokenVerifySerializer(serializers.Serializer):
+    """Payload contract for validating a password reset link before rendering reset inputs."""
+
+    token = serializers.CharField(
+        required=True,
+        min_length=16,
+        help_text="Single-use URL-safe password reset token."
+    )
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    """Payload contract for redeeming a reset token and setting a validated new password."""
+
+    token = serializers.CharField(
+        required=True,
+        min_length=16,
+        help_text="Single-use URL-safe token received via password reset email."
+    )
+    new_password = serializers.CharField(
+        required=True,
+        write_only=True,
+        min_length=8,
+        style={'input_type': 'password'},
+        help_text="New strong account password (minimum 8 characters)."
+    )
+    confirm_password = serializers.CharField(
+        required=False,
+        write_only=True,
+        allow_blank=True,
+        style={'input_type': 'password'},
+        help_text="Optional matching password confirmation field."
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        """
+        Ensure new_password matches confirm_password when confirm_password is supplied.
+
+        :param attrs: Submitted serializer fields.
+        :return: Validated fields dictionary.
+        :raises serializers.ValidationError: If password confirmation does not match.
+        """
+        confirm = attrs.get('confirm_password')
+        if confirm and attrs.get('new_password') != confirm:
+            raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
+        return attrs
+
+
+

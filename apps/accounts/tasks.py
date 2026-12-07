@@ -287,3 +287,135 @@ def send_staff_invitation_email_task(
         if not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
             raise self.retry(exc=exc)
         raise exc
+
+
+def _resolve_sender_header() -> str:
+    """
+    Format DEFAULT_FROM_EMAIL consistently with RFC 5322 quoting when sender names include dots.
+
+    :return: Sanitized From header string.
+    """
+    from_email = getattr(settings, 'DEFAULT_FROM_EMAIL', '"Influencers.com" <support@influencers.com>')
+    if '<' in from_email and not from_email.startswith('"'):
+        name, addr = from_email.split('<', 1)
+        clean_name = name.strip()
+        if '.' in clean_name:
+            return f'"{clean_name}" <{addr}'
+    return from_email
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_password_reset_email_task(
+    self,
+    email: str,
+    reset_url: str,
+    expiry_minutes: int = 15,
+    display_name: str = ""
+) -> bool:
+    """
+    Dispatch a single-use, time-limited password reset email to a Creator, Business, or Staff user.
+
+    :param self: Celery task execution instance for retry control.
+    :param email: Recipient account email address.
+    :param reset_url: Origin-validated HTTPS/localhost reset link embedding the raw one-time token.
+    :param expiry_minutes: Token validity duration displayed to the user.
+    :param display_name: Optional personalized recipient display name.
+    :return: True when transactional email dispatch completes without error.
+    :raises Exception: Propagates SMTP transport errors to Celery retry backoff.
+    """
+    subject = "Reset Your Password — Influencers.com"
+    from_email = _resolve_sender_header()
+    context = {
+        'email': email,
+        'reset_url': reset_url,
+        'expiry_minutes': expiry_minutes,
+        'display_name': display_name,
+    }
+
+    try:
+        html_content = render_to_string('emails/password_reset.html', context)
+    except Exception as render_err:
+        logger.warning(f"Failed to render password_reset.html template: {render_err}.")
+        html_content = (
+            f"<html><body><h2>Reset Your Password</h2>"
+            f"<p>Click the single-use link below to reset your Influencers.com password "
+            f"(expires in {expiry_minutes} minutes):</p>"
+            f"<p><a href=\"{reset_url}\">Reset Password</a></p></body></html>"
+        )
+
+    try:
+        text_content = render_to_string('emails/password_reset.txt', context)
+    except Exception:
+        text_content = strip_tags(html_content)
+
+    try:
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=text_content,
+            from_email=from_email,
+            to=[email]
+        )
+        msg.attach_alternative(html_content, "text/html")
+        msg.send(fail_silently=False)
+        logger.info("Password reset email dispatched.")
+        return True
+    except Exception as exc:
+        logger.error(f"Failed to dispatch password reset email: {exc}")
+        if not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+            raise self.retry(exc=exc)
+        raise exc
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_password_changed_email_task(
+    self,
+    email: str,
+    login_url: str = "",
+    display_name: str = ""
+) -> bool:
+    """
+    Dispatch a security alert email immediately after an account password is changed or reset.
+
+    :param self: Celery task execution instance for retry control.
+    :param email: Account owner email address.
+    :param login_url: Safe portal login link for quick sign-in.
+    :param display_name: Optional recipient display name.
+    :return: True when alert notification succeeds.
+    :raises Exception: Propagates SMTP transport errors to Celery retry backoff.
+    """
+    subject = "Security Alert: Your Password Was Changed — Influencers.com"
+    from_email = _resolve_sender_header()
+    greeting = display_name or "there"
+    text_content = (
+        f"Hello {greeting},\n\n"
+        f"Your Influencers.com account password ({email}) was just updated.\n"
+        f"{f'Sign in: {login_url}' if login_url else ''}\n\n"
+        f"If you did not perform this change, contact support@influencers.com immediately."
+    )
+    html_content = (
+        f"<html><body style='font-family:sans-serif;color:#334155;'>"
+        f"<h2>Password Updated</h2>"
+        f"<p>Hello {greeting},</p>"
+        f"<p>Your Influencers.com account password (<strong>{email}</strong>) was just updated.</p>"
+        f"<p>If you did not perform this change, contact "
+        f"<a href='mailto:support@influencers.com'>support@influencers.com</a> immediately.</p>"
+        f"</body></html>"
+    )
+
+    try:
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=text_content,
+            from_email=from_email,
+            to=[email]
+        )
+        msg.attach_alternative(html_content, "text/html")
+        msg.send(fail_silently=False)
+        logger.info("Password change confirmation alert dispatched.")
+        return True
+    except Exception as exc:
+        logger.error(f"Failed to dispatch password change confirmation alert: {exc}")
+        if not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+            raise self.retry(exc=exc)
+        raise exc
+
