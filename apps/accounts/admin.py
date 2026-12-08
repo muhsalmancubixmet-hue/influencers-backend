@@ -6,7 +6,9 @@ from apps.accounts.models import (
     RoleTemplate,
     RolePermission,
     StaffInvitation,
-    PasswordResetToken
+    PasswordResetToken,
+    CrossPortalSSOTicket,
+    SavedCreatorBookmark
 )
 
 
@@ -74,3 +76,20 @@ class PasswordResetTokenAdmin(admin.ModelAdmin):
     list_filter = ('is_deleted', 'used_at')
     search_fields = ('user__email', 'requested_ip')
     readonly_fields = ('token_hash', 'expires_at', 'used_at', 'requested_ip', 'created_at', 'updated_at')
+
+
+@admin.register(CrossPortalSSOTicket)
+class CrossPortalSSOTicketAdmin(admin.ModelAdmin):
+    """Audit inspection view for short-lived cross-portal SSO handoff tickets."""
+    list_display = ('user', 'target_portal', 'next_path', 'expires_at', 'used_at', 'created_at')
+    list_filter = ('target_portal', 'used_at')
+    search_fields = ('user__email',)
+    readonly_fields = ('token_hash', 'expires_at', 'used_at', 'created_at', 'updated_at')
+
+
+@admin.register(SavedCreatorBookmark)
+class SavedCreatorBookmarkAdmin(admin.ModelAdmin):
+    """Saved creator bookmark records linked to marketplace accounts."""
+    list_display = ('user', 'creator', 'is_deleted', 'created_at')
+    list_filter = ('is_deleted',)
+    search_fields = ('user__email', 'creator__handle', 'creator__display_name')

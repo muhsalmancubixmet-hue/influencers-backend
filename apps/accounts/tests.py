@@ -675,6 +675,163 @@ class PasswordResetSecurityWorkflowTests(TestCase):
         )
 
 
+class CrossPortalSSOAndSavedCreatorTests(TestCase):
+    """
+    Security & integration regression suite for:
+    - GET /api/v1/auth/me/ authenticated identity hydration
+    - POST /api/v1/auth/sso/ticket/ & POST /api/v1/auth/sso/exchange/ single-use SHA-256 SSO
+    - Tenant boundary enforcement (CREATOR cannot issue BUSINESS ticket and vice versa)
+    - SavedCreatorBookmark persistence + BusinessShortlist synchronization
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        from apps.creators.models import CreatorProfile, ProfileStatus
+        from apps.businesses.models import BusinessProfile, BusinessStatus
+
+        cache.clear()
+        self.client = APIClient()
+
+        self.creator_user = User.objects.create_user(
+            username='creator_sso@example.com',
+            email='creator_sso@example.com',
+            password='Password#2026!',
+            role='CREATOR',
+            is_active=True,
+        )
+        self.creator = CreatorProfile.objects.create(
+            user=self.creator_user,
+            handle='sso.creator',
+            display_name='SSO Creator',
+            status=ProfileStatus.ACTIVE,
+        )
+
+        self.biz_user = User.objects.create_user(
+            username='brand_sso@example.com',
+            email='brand_sso@example.com',
+            password='Password#2026!',
+            role='BUSINESS',
+            is_active=True,
+        )
+        self.business = BusinessProfile.objects.create(
+            user=self.biz_user,
+            company_name='Kochi Spice Brand',
+            business_type='Food & Beverage',
+            contact_name='Riya',
+            contact_email='brand_sso@example.com',
+            status=BusinessStatus.ACTIVE,
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_portal_role_boundary_on_login_and_sso_exchange_lifecycle(self):
+        """
+        Verify business portal login blocks creator credentials, auth/me returns identity,
+        and single-use SSO tickets exchange cleanly once while blocking replay/cross-portal abuse.
+        """
+        import urllib.parse
+        from apps.accounts.models import CrossPortalSSOTicket
+
+        # Creator rejected when trying to sign in under business portal tab
+        wrong_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator_sso@example.com', 'password': 'Password#2026!', 'portal': 'business'},
+            format='json',
+        )
+        self.assertEqual(wrong_login.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Creator authenticates cleanly and inspects /auth/me/
+        self.client.force_authenticate(user=self.creator_user)
+        me_res = self.client.get('/api/v1/auth/me/')
+        self.assertEqual(me_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_res.data['role'], 'CREATOR')
+        self.assertEqual(me_res.data['handle'], 'sso.creator')
+
+        # Creator cannot mint a Business Suite SSO ticket
+        forbidden_sso = self.client.post(
+            '/api/v1/auth/sso/ticket/',
+            {'target_portal': 'business', 'next_path': '/'},
+            format='json',
+        )
+        self.assertEqual(forbidden_sso.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Creator mints single-use SSO ticket for Creator Hub with open-redirect guard on next_path
+        ok_sso = self.client.post(
+            '/api/v1/auth/sso/ticket/',
+            {'target_portal': 'creator', 'next_path': '//evil.example.com'},
+            format='json',
+        )
+        self.assertEqual(ok_sso.status_code, status.HTTP_200_OK)
+        redirect_url = ok_sso.data['redirect_url']
+        parsed = urllib.parse.urlparse(redirect_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        code = qs['code'][0]
+        self.assertEqual(qs['next'][0], '/')
+
+        # Wrong target_portal exchange fails
+        anon = APIClient()
+        bad_exchange = anon.post(
+            '/api/v1/auth/sso/exchange/',
+            {'code': code, 'target_portal': 'business'},
+            format='json',
+        )
+        self.assertEqual(bad_exchange.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid exchange issues JWT pair and burns ticket atomically
+        good_exchange = anon.post(
+            '/api/v1/auth/sso/exchange/',
+            {'code': code, 'target_portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(good_exchange.status_code, status.HTTP_200_OK)
+        self.assertIn('access', good_exchange.data)
+        self.assertEqual(good_exchange.data['user']['email'], 'creator_sso@example.com')
+
+        # Replay attack rejected
+        replay = anon.post(
+            '/api/v1/auth/sso/exchange/',
+            {'code': code, 'target_portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(replay.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIsNotNone(CrossPortalSSOTicket.objects.first().used_at)
+
+    def test_saved_creator_bookmark_persists_and_syncs_business_shortlist(self):
+        """
+        Verify Business user bookmarking a creator persists in SavedCreatorBookmark and
+        mirrors cleanly into BusinessShortlist ('Saved Creators').
+        """
+        from apps.businesses.models import BusinessShortlist, ShortlistEntry
+
+        self.client.force_authenticate(user=self.biz_user)
+        t1 = self.client.post(
+            '/api/v1/auth/saved-creators/toggle/',
+            {'creator_slug': 'sso.creator'},
+            format='json',
+        )
+        self.assertEqual(t1.status_code, status.HTTP_200_OK)
+        self.assertTrue(t1.data['is_saved'])
+
+        list_res = self.client.get('/api/v1/auth/saved-creators/')
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_res.data['count'], 1)
+
+        sl = BusinessShortlist.objects.get(business=self.business, name='Saved Creators')
+        self.assertTrue(ShortlistEntry.objects.filter(shortlist=sl, creator=self.creator).exists())
+
+        t2 = self.client.post(
+            '/api/v1/auth/saved-creators/toggle/',
+            {'creator_slug': 'sso.creator'},
+            format='json',
+        )
+        self.assertEqual(t2.status_code, status.HTTP_200_OK)
+        self.assertFalse(t2.data['is_saved'])
+        self.assertFalse(ShortlistEntry.objects.filter(shortlist=sl, creator=self.creator).exists())
+
+
+
 
 
 

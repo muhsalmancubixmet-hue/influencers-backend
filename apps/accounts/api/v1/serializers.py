@@ -93,6 +93,10 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 raise serializers.ValidationError({
                     "detail": "Access forbidden: This portal is strictly restricted to creator accounts."
                 })
+            elif normalized_portal == 'business' and self.user.role != UserRole.BUSINESS and not self.user.is_superuser:
+                raise serializers.ValidationError({
+                    "detail": "Access forbidden: This portal is strictly restricted to business accounts."
+                })
 
         # -------------------------------------------------------------
         # STEP 3: Polymorphic profile identifier resolution
@@ -466,6 +470,76 @@ class PasswordResetConfirmSerializer(serializers.Serializer):
         confirm = attrs.get('confirm_password')
         if confirm and attrs.get('new_password') != confirm:
             raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
+        return attrs
+
+
+class SSOTicketRequestSerializer(serializers.Serializer):
+    """Input contract for requesting a single-use encrypted cross-portal SSO handoff link."""
+
+    target_portal = serializers.ChoiceField(
+        choices=['creator', 'business', 'marketplace'],
+        help_text="Destination portal key ('creator', 'business', or 'marketplace')."
+    )
+    next_path = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=255,
+        default='/',
+        help_text="Safe relative route path inside destination portal starting with '/'."
+    )
+
+    def validate_next_path(self, value: str) -> str:
+        """
+        Enforce strict relative URL path formatting preventing open-redirect vulnerabilities.
+
+        :param value: Candidate redirect path string.
+        :return: Sanitized relative path starting with single '/'.
+        """
+        clean = (value or '/').strip()
+        if not clean.startswith('/') or clean.startswith('//'):
+            return '/'
+        return clean
+
+
+class SSOTicketExchangeSerializer(serializers.Serializer):
+    """Input contract for redeeming a 60-second single-use SSO handoff ticket for JWT credentials."""
+
+    code = serializers.CharField(
+        required=True,
+        min_length=16,
+        help_text="Single-use URL-safe SSO handoff code."
+    )
+    target_portal = serializers.ChoiceField(
+        choices=['creator', 'business', 'marketplace'],
+        help_text="Portal identifier confirming token audience."
+    )
+
+
+class SavedCreatorToggleSerializer(serializers.Serializer):
+    """Input contract for toggling an authenticated creator bookmark."""
+
+    creator_slug = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=120,
+        help_text="Creator handle or slug."
+    )
+    creator_id = serializers.UUIDField(
+        required=False,
+        allow_null=True,
+        help_text="CreatorProfile UUID."
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        """
+        Require at least one creator identifier (creator_slug or creator_id).
+
+        :param attrs: Candidate payload fields.
+        :return: Validated attribute dict.
+        :raises serializers.ValidationError: If neither creator_slug nor creator_id is supplied.
+        """
+        if not attrs.get('creator_slug') and not attrs.get('creator_id'):
+            raise serializers.ValidationError("Either creator_slug or creator_id is required.")
         return attrs
 
 

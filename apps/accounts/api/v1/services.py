@@ -866,3 +866,316 @@ def confirm_password_reset(
         'detail': 'Your password has been reset successfully. You can now sign in with your new password.'
     }
 
+
+SSO_TICKET_EXPIRY_SECONDS = 60
+
+
+def get_authenticated_user_summary(user: User) -> dict:
+    """
+    Build normalized authenticated profile metadata across Creator, Business, and Staff roles.
+
+    :param user: Authenticated User instance.
+    :return: Dictionary containing user identity, role, profile_id, handle, display_name, company_name, and avatar_url.
+    """
+    profile_id = None
+    handle = ''
+    display_name = ''
+    company_name = ''
+    avatar_url = ''
+
+    if user.role == UserRole.CREATOR and hasattr(user, 'creator_profile'):
+        cp = user.creator_profile
+        profile_id = str(cp.id)
+        handle = cp.handle or ''
+        display_name = cp.display_name or cp.handle or user.email
+        avatar_url = cp.photo_url or ''
+    elif user.role == UserRole.BUSINESS and hasattr(user, 'business_profile'):
+        bp = user.business_profile
+        profile_id = str(bp.id)
+        handle = bp.handle or ''
+        company_name = bp.company_name or ''
+        display_name = bp.company_name or bp.contact_name or user.email
+        avatar_url = bp.logo_url or ''
+    elif hasattr(user, 'staff_profile'):
+        sp = user.staff_profile
+        profile_id = str(sp.id)
+        display_name = f"{user.first_name} {user.last_name}".strip() or user.email
+    else:
+        display_name = f"{user.first_name} {user.last_name}".strip() or user.email
+
+    return {
+        'id': str(user.id),
+        'email': user.email,
+        'first_name': user.first_name,
+        'last_name': user.last_name,
+        'role': user.role,
+        'is_staff': bool(
+            user.role in [UserRole.STAFF, UserRole.SUPER_ADMIN]
+            or user.is_staff
+            or user.is_superuser
+        ),
+        'profile_id': profile_id,
+        'handle': handle,
+        'display_name': display_name,
+        'company_name': company_name,
+        'avatar_url': avatar_url,
+    }
+
+
+def _resolve_sso_destination_origin(target_portal: str, frontend_base_url: str = '') -> str:
+    """
+    Resolve a strictly whitelisted destination origin for cross-portal SSO callbacks.
+
+    :param target_portal: Normalized target portal key ('creator', 'business', or 'marketplace').
+    :param frontend_base_url: Calling origin hint used strictly to stay consistent between localhost vs prod.
+    :return: Destination origin URL with no trailing slash.
+    """
+    from django.conf import settings
+
+    if target_portal == 'creator':
+        return getattr(settings, 'CREATOR_HUB_URL', 'http://localhost:8080').rstrip('/')
+    if target_portal == 'business':
+        return getattr(settings, 'BUSINESS_PORTAL_URL', 'http://localhost:8083').rstrip('/')
+    return getattr(settings, 'MARKETPLACE_URL', 'http://localhost:8082').rstrip('/')
+
+
+def issue_cross_portal_sso_ticket(
+    *,
+    user: User,
+    target_portal: str,
+    next_path: str = '/',
+    frontend_base_url: str = '',
+    request=None,
+) -> dict:
+    """
+    Create a single-use 60-second SHA-256-hashed SSO ticket for automatic portal sign-in.
+
+    Enforces strict tenant portal isolation before issuing tickets so Creators cannot
+    generate Business Suite SSO tickets and Brands cannot generate Creator Hub SSO tickets.
+
+    :param user: Active authenticated User requesting portal switch.
+    :param target_portal: Target portal ('creator', 'business', or 'marketplace').
+    :param next_path: Sanitized relative path inside destination portal.
+    :param frontend_base_url: Source origin hint.
+    :param request: Optional DRF request for forensic AuditLog context.
+    :return: Dictionary containing one-time callback redirect_url, target_portal, and expires_in_seconds.
+    :raises ValidationError: If user lacks active account or violates target portal role boundary.
+    """
+    import secrets
+    from apps.accounts.models import CrossPortalSSOTicket, SSOPortalTarget
+    from apps.common.api.v1.services import record_audit_log
+
+    if not user.is_active or user.is_deleted:
+        raise ValidationError("Account is inactive.")
+
+    portal = (target_portal or '').strip().lower()
+    if portal not in {SSOPortalTarget.CREATOR, SSOPortalTarget.BUSINESS, SSOPortalTarget.MARKETPLACE}:
+        raise ValidationError("Unsupported target portal.")
+
+    # Step 1: Enforce strict tenant boundary per BACKEND_ENGINEERING_RULES Rule 3
+    if portal == SSOPortalTarget.CREATOR and user.role != UserRole.CREATOR and not user.is_superuser:
+        raise ValidationError("Only creator accounts can sign into Creator Hub.")
+    if portal == SSOPortalTarget.BUSINESS and user.role != UserRole.BUSINESS and not user.is_superuser:
+        raise ValidationError("Only business accounts can sign into Business Suite.")
+
+    safe_next = (next_path or '/').strip()
+    if not safe_next.startswith('/') or safe_next.startswith('//'):
+        safe_next = '/'
+
+    # Step 2: Generate URL-safe ticket secret and persist strictly SHA-256 hash
+    raw_code = secrets.token_urlsafe(32)
+    token_hash = _hash_reset_token(raw_code)
+    expires_at = timezone.now() + timedelta(seconds=SSO_TICKET_EXPIRY_SECONDS)
+
+    with transaction.atomic():
+        ticket = CrossPortalSSOTicket.objects.create(
+            user=user,
+            target_portal=portal,
+            token_hash=token_hash,
+            next_path=safe_next[:255],
+            expires_at=expires_at,
+        )
+        record_audit_log(
+            admin=user,
+            action='SSO_TICKET_ISSUED',
+            entity='CrossPortalSSOTicket',
+            entity_id=str(ticket.id),
+            request=request,
+            reason=f"Issued SSO handoff ticket to {portal}",
+        )
+
+    dest_origin = _resolve_sso_destination_origin(portal, frontend_base_url)
+    from urllib.parse import quote
+    redirect_url = f"{dest_origin}/sso-callback?code={quote(raw_code)}&next={quote(safe_next)}"
+
+    return {
+        'redirect_url': redirect_url,
+        'target_portal': portal,
+        'expires_in_seconds': SSO_TICKET_EXPIRY_SECONDS,
+    }
+
+
+@transaction.atomic
+def exchange_cross_portal_sso_ticket(
+    *,
+    code: str,
+    target_portal: str,
+    request=None,
+) -> dict:
+    """
+    Atomically redeem a 60-second SSO handoff ticket and issue fresh SimpleJWT credentials.
+
+    Uses select_for_update() row locking to prevent parallel replay attacks, verifies audience
+    target_portal parity, and embeds custom tenancy claims cleanly.
+
+    :param code: Single-use URL-safe code from sso-callback URL.
+    :param target_portal: Claimed target portal invoking exchange.
+    :param request: Optional DRF request for audit metadata.
+    :return: Dictionary containing access, refresh, next_path, and normalized user summary.
+    :raises ValidationError: When code is missing, expired, already redeemed, or mismatched portal.
+    """
+    from apps.accounts.models import CrossPortalSSOTicket, SSOPortalTarget
+    from apps.accounts.api.v1.serializers import CustomTokenObtainPairSerializer
+    from apps.common.api.v1.services import record_audit_log
+
+    clean_code = (code or '').strip()
+    portal = (target_portal or '').strip().lower()
+    if len(clean_code) < 16 or portal not in {SSOPortalTarget.CREATOR, SSOPortalTarget.BUSINESS, SSOPortalTarget.MARKETPLACE}:
+        raise ValidationError("Invalid SSO handoff parameters.")
+
+    # Step 1: Lock ticket row atomically and enforce single-use audience checks
+    token_hash = _hash_reset_token(clean_code)
+    ticket = CrossPortalSSOTicket.objects.select_for_update().select_related('user').filter(
+        token_hash=token_hash,
+        is_deleted=False,
+    ).first()
+
+    if not ticket or not ticket.is_usable():
+        raise ValidationError("This SSO login ticket has expired or was already used.")
+    if ticket.target_portal != portal:
+        raise ValidationError("SSO ticket audience mismatch.")
+
+    user = ticket.user
+    if not user.is_active or user.is_deleted:
+        raise ValidationError("Account is inactive.")
+
+    if portal == SSOPortalTarget.CREATOR and user.role != UserRole.CREATOR and not user.is_superuser:
+        raise ValidationError("Access forbidden: Only creator accounts can access Creator Hub.")
+    if portal == SSOPortalTarget.BUSINESS and user.role != UserRole.BUSINESS and not user.is_superuser:
+        raise ValidationError("Access forbidden: Only business accounts can access Business Suite.")
+
+    # Step 2: Consume ticket atomically and mint JWT pair with standard tenancy claims
+    ticket.used_at = timezone.now()
+    ticket.save(update_fields=['used_at', 'updated_at'])
+
+    refresh = CustomTokenObtainPairSerializer.get_token(user)
+    record_audit_log(
+        admin=user,
+        action='SSO_TICKET_EXCHANGED',
+        entity='CrossPortalSSOTicket',
+        entity_id=str(ticket.id),
+        request=request,
+        result='SUCCESS',
+        reason=f"Exchanged SSO ticket into {portal}",
+    )
+
+    return {
+        'access': str(refresh.access_token),
+        'refresh': str(refresh),
+        'next_path': ticket.next_path or '/',
+        'user': get_authenticated_user_summary(user),
+    }
+
+
+def list_saved_creators_summary(user: User) -> list:
+    """
+    Return normalized Creator card summaries saved by the authenticated user.
+
+    :param user: Authenticated User instance.
+    :return: List of serialized creator profile dicts matching marketplace Creator interface.
+    """
+    from apps.accounts.models import SavedCreatorBookmark
+    from apps.creators.api.v1.serializers import PublicCreatorListSerializer
+
+    bookmarks = SavedCreatorBookmark.objects.select_related(
+        'creator',
+        'creator__user',
+        'creator__primary_location',
+        'creator__primary_location__parent',
+    ).prefetch_related(
+        'creator__categories',
+        'creator__social_accounts',
+        'creator__services',
+    ).filter(
+        user=user,
+        is_deleted=False,
+        creator__is_deleted=False,
+    ).order_by('-created_at')[:100]
+
+    creators_list = [b.creator for b in bookmarks]
+    return PublicCreatorListSerializer(creators_list, many=True).data
+
+
+@transaction.atomic
+def toggle_saved_creator_bookmark(*, user: User, creator_slug: str = '', creator_id: str = '') -> dict:
+    """
+    Toggle creator bookmark persistence for an authenticated user and synchronize
+    with BusinessShortlist ('Saved Creators') for Business accounts.
+
+    :param user: Authenticated User instance.
+    :param creator_slug: Creator handle or slug identifier.
+    :param creator_id: CreatorProfile UUID string fallback.
+    :return: Dictionary containing creator_id, creator_slug, and boolean is_saved state.
+    :raises ValidationError: When target creator profile is not found.
+    """
+    import uuid
+    from apps.accounts.models import SavedCreatorBookmark
+    from apps.businesses.models import BusinessShortlist, ShortlistEntry
+    from apps.creators.models import CreatorProfile, ProfileStatus
+
+    qs = CreatorProfile.objects.filter(status=ProfileStatus.ACTIVE, is_deleted=False)
+    creator = None
+    if creator_id:
+        try:
+            uid = uuid.UUID(str(creator_id).strip())
+            creator = qs.filter(id=uid).first()
+        except ValueError:
+            pass
+    if not creator and creator_slug:
+        clean_slug = str(creator_slug).strip().lstrip('@').lower()
+        creator = qs.filter(handle__iexact=clean_slug).first()
+
+    if not creator:
+        raise ValidationError("Creator not found.")
+
+    existing = SavedCreatorBookmark.objects.filter(user=user, creator=creator, is_deleted=False).first()
+    if existing:
+        existing.soft_delete()
+        is_saved = False
+    else:
+        soft_deleted = SavedCreatorBookmark.objects.filter(user=user, creator=creator, is_deleted=True).first()
+        if soft_deleted:
+            soft_deleted.restore()
+        else:
+            SavedCreatorBookmark.objects.create(user=user, creator=creator)
+        is_saved = True
+
+    # Mirror seamlessly with Business Suite Shortlists when saver is a Business account
+    if user.role == UserRole.BUSINESS and hasattr(user, 'business_profile'):
+        bp = user.business_profile
+        shortlist, _ = BusinessShortlist.objects.get_or_create(
+            business=bp,
+            name="Saved Creators",
+            defaults={'description': "Quick-saved creators roster.", 'color': 'emerald'},
+        )
+        if is_saved:
+            ShortlistEntry.objects.get_or_create(shortlist=shortlist, creator=creator)
+        else:
+            ShortlistEntry.objects.filter(shortlist=shortlist, creator=creator).delete()
+
+    return {
+        'creator_id': str(creator.id),
+        'creator_slug': creator.handle,
+        'is_saved': is_saved,
+    }
+

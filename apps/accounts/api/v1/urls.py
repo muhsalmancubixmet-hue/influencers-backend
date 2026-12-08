@@ -16,6 +16,11 @@ from apps.accounts.api.v1.views import (
     PasswordResetRequestView,
     PasswordResetVerifyView,
     PasswordResetConfirmView,
+    AuthMeView,
+    SSOTicketCreateView,
+    SSOTicketExchangeView,
+    SavedCreatorListView,
+    SavedCreatorToggleView,
     MfaToggleView,
     AccountDeleteView
 )
@@ -24,6 +29,11 @@ urlpatterns = [
     # Auth & Account management endpoints
     path('auth/token/', CustomTokenObtainPairView.as_view(), name='auth_token_obtain_pair'),
     path('auth/token/refresh/', TokenRefreshView.as_view(), name='auth_token_refresh'),
+    path('auth/me/', AuthMeView.as_view(), name='auth_me'),
+    path('auth/sso/ticket/', SSOTicketCreateView.as_view(), name='auth_sso_ticket'),
+    path('auth/sso/exchange/', SSOTicketExchangeView.as_view(), name='auth_sso_exchange'),
+    path('auth/saved-creators/', SavedCreatorListView.as_view(), name='auth_saved_creators_list'),
+    path('auth/saved-creators/toggle/', SavedCreatorToggleView.as_view(), name='auth_saved_creators_toggle'),
     path('auth/creator/register/', CreatorRegistrationView.as_view(), name='auth_creator_register'),
     path('auth/verify-email/', EmailVerificationView.as_view(), name='auth_verify_email'),
     path('auth/revoke-registration/', RevokeRegistrationView.as_view(), name='auth_revoke_registration'),

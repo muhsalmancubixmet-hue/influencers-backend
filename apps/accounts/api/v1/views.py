@@ -643,4 +643,153 @@ class PasswordResetConfirmView(APIView):
         return Response(result, status=status.HTTP_200_OK)
 
 
+class AuthMeView(APIView):
+    """
+    Authenticated session identity endpoint returning role, display details, avatar, and profile summary.
+    Enables Marketplace (8082) and portals to hydrate current user context cleanly without stale local data.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        """
+        Return verified identity details for the logged-in user.
+
+        :param request: Authenticated HTTP GET request.
+        :return: 200 OK user summary JSON.
+        """
+        from apps.accounts.api.v1.services import get_authenticated_user_summary
+        return Response(get_authenticated_user_summary(request.user), status=status.HTTP_200_OK)
+
+
+class SSOTicketCreateView(APIView):
+    """
+    Issue a single-use, 60-second hashed SSO handoff ticket enabling seamless portal switching.
+    Requires full JWT authentication on the source portal and enforces destination role boundaries.
+    """
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'user'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Create short-lived SSO exchange ticket for target_portal and safe relative next_path.
+
+        :param request: Authenticated HTTP POST with target_portal and optional next_path.
+        :return: 200 OK {'redirect_url', 'target_portal', 'expires_in_seconds'} or 403/400 error.
+        """
+        from apps.accounts.api.v1.serializers import SSOTicketRequestSerializer
+        from apps.accounts.api.v1.services import issue_cross_portal_sso_ticket
+        from apps.common.ws_auth import get_request_origin
+
+        serializer = SSOTicketRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = issue_cross_portal_sso_ticket(
+                user=request.user,
+                target_portal=serializer.validated_data['target_portal'],
+                next_path=serializer.validated_data.get('next_path') or '/',
+                frontend_base_url=get_request_origin(request),
+                request=request,
+            )
+        except ValidationError as err:
+            err_msg = " ".join(err.messages) if hasattr(err, 'messages') else (err.message if hasattr(err, 'message') else str(err))
+            return Response({'detail': err_msg}, status=status.HTTP_403_FORBIDDEN)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class SSOTicketExchangeView(APIView):
+    """
+    Public single-use SSO handoff redemption endpoint exchanging a 60-second code for JWT credentials.
+    AllowAny justified strictly for redeeming unguessable SHA-256-hashed one-time handoff codes;
+    throttled under 'auth' scope and enforces atomic row locking + target_portal match.
+    """
+
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'auth'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Redeem SSO handoff code atomically and issue SimpleJWT access/refresh tokens + user summary.
+
+        :param request: HTTP POST containing one-time code and target_portal identifier.
+        :return: 200 OK JWT pair + user metadata + safe next_path, or 400 Bad Request on invalid/expired code.
+        """
+        from apps.accounts.api.v1.serializers import SSOTicketExchangeSerializer
+        from apps.accounts.api.v1.services import exchange_cross_portal_sso_ticket
+
+        serializer = SSOTicketExchangeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = exchange_cross_portal_sso_ticket(
+                code=serializer.validated_data['code'],
+                target_portal=serializer.validated_data['target_portal'],
+                request=request,
+            )
+        except ValidationError as err:
+            err_msg = " ".join(err.messages) if hasattr(err, 'messages') else (err.message if hasattr(err, 'message') else str(err))
+            return Response({'detail': err_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class SavedCreatorListView(APIView):
+    """
+    List all creator profiles bookmarked by the authenticated user.
+    Strictly scoped to request.user with pagination cap matching marketplace shortlist drawer.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        """
+        Retrieve authenticated user's persisted saved creator bookmarks.
+
+        :param request: Authenticated HTTP GET request.
+        :return: 200 OK JSON list under 'results'.
+        """
+        from apps.accounts.api.v1.services import list_saved_creators_summary
+        results = list_saved_creators_summary(request.user)
+        return Response({'results': results, 'count': len(results)}, status=status.HTTP_200_OK)
+
+
+class SavedCreatorToggleView(APIView):
+    """
+    Toggle an authenticated creator bookmark atomically in SavedCreatorBookmark and
+    mirror onto BusinessShortlist ('Saved Creators') for Business accounts.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        """
+        Toggle creator bookmark state for request.user.
+
+        :param request: Authenticated HTTP POST with creator_slug or creator_id.
+        :return: 200 OK {'creator_id', 'creator_slug', 'is_saved'} or 400/404 error.
+        """
+        from apps.accounts.api.v1.serializers import SavedCreatorToggleSerializer
+        from apps.accounts.api.v1.services import toggle_saved_creator_bookmark
+
+        serializer = SavedCreatorToggleSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = toggle_saved_creator_bookmark(
+                user=request.user,
+                creator_slug=serializer.validated_data.get('creator_slug', ''),
+                creator_id=str(serializer.validated_data.get('creator_id') or ''),
+            )
+        except ValidationError as err:
+            err_msg = " ".join(err.messages) if hasattr(err, 'messages') else (err.message if hasattr(err, 'message') else str(err))
+            return Response({'detail': err_msg}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+
 
