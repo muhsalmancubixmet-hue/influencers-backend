@@ -361,6 +361,9 @@ else:
     CORS_ALLOWED_ORIGIN_REGEXES = [
         r"^https:\/\/.*\.vercel\.app$",
     ]
+    if DEBUG:
+        # Permit *.localhost origins during local development for subdomain portfolio testing
+        CORS_ALLOWED_ORIGIN_REGEXES.append(r"^http:\/\/[a-z0-9-]+\.localhost(:[0-9]+)?$")
 
 # Whitelisted HTTP headers permitted in cross-origin preflight requests
 from corsheaders.defaults import default_headers
@@ -474,6 +477,8 @@ REST_FRAMEWORK = {
         'inquiry': '10/minute',
         'ai': '30/minute',
         'public_feed': '60/minute',
+        'public_portfolio': '60/minute',  # Public standardized portfolio lookup rate limit
+        'public_portfolio_track': '30/minute',  # Public portfolio view-tracking throttle
     },
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,
@@ -546,4 +551,7 @@ RAZORPAY_MODE = os.environ.get('RAZORPAY_MODE', 'test')
 
 # Google Gemini Generative AI Server Key (keep strictly server-side; never expose in frontend bundles)
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+
+# Base domain used when constructing creator portfolio subdomain URLs (e.g. 'influencers.com')
+PUBLIC_PORTFOLIO_DOMAIN = os.environ.get('PUBLIC_PORTFOLIO_DOMAIN', 'influencers.com').strip().lower() or 'influencers.com'
 

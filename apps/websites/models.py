@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.utils.text import slugify
 
@@ -137,7 +138,9 @@ class CreatorWebsite(BaseModel):
         
         :return: Subdomain and creator handle.
         """
-        return f"{self.subdomain}.influencers.site (@{self.creator.handle})"
+        # Resolve configurable base domain so string output matches active deployment domain
+        domain = getattr(settings, 'PUBLIC_PORTFOLIO_DOMAIN', 'influencers.com')
+        return f"{self.subdomain}.{domain} (@{self.creator.handle})"
 
     def save(self, *args, **kwargs) -> None:
         """

@@ -1,17 +1,27 @@
 from django.urls import path
 from apps.websites.api.v1.views import (
-    CreatorWebsiteView,
-    CreatorWebsiteDomainView,
     AdminDomainListView,
     AdminDomainVerifyView,
+    AdminWebsiteDetailView,
     AdminWebsiteListView,
-    AdminWebsiteDetailView
+    CreatorWebsiteDomainView,
+    CreatorWebsitePublishView,
+    CreatorWebsiteUnpublishView,
+    CreatorWebsiteView,
+    PublicPortfolioResolveView,
+    PublicPortfolioTrackView,
 )
 
 urlpatterns = [
-    # Creator website & domain builder
+    # Creator self-scoped standardized website management
     path('creator/website/', CreatorWebsiteView.as_view(), name='creator_website'),
+    path('creator/website/publish/', CreatorWebsitePublishView.as_view(), name='creator_website_publish'),
+    path('creator/website/unpublish/', CreatorWebsiteUnpublishView.as_view(), name='creator_website_unpublish'),
     path('creator/website/domain/', CreatorWebsiteDomainView.as_view(), name='creator_website_domain'),
+
+    # Public standardized portfolio resolver & approximate view counter
+    path('public/portfolios/resolve/', PublicPortfolioResolveView.as_view(), name='public_portfolios_resolve'),
+    path('public/portfolios/track-view/', PublicPortfolioTrackView.as_view(), name='public_portfolios_track_view'),
 
     # Admin custom domain management & DNS verification
     path('admin/domains/', AdminDomainListView.as_view(), name='admin_domains_list'),
