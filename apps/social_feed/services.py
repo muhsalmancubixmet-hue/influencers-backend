@@ -223,14 +223,27 @@ def create_social_post(*, user: User, validated_data: Dict) -> SocialPost:
     if not media_items:
         raise ValidationError('At least one image or video attachment is required.')
 
-    # Step 2: Determine post layout classification if caller sent generic or carousel slides
+    # Step 2: Derive accurate post layout classification from actual media slides
     requested_type = validated_data.get('post_type') or PostType.IMAGE
+    first_slide = media_items[0]
+    first_media_type = (first_slide.get('media_type') or 'IMAGE').upper()
+    if first_slide.get('media_asset_id'):
+        first_asset = MediaAsset.objects.filter(
+            id=first_slide['media_asset_id'],
+            uploader=user,
+            is_deleted=False,
+        ).only('file_type').first()
+        if first_asset and first_asset.file_type == 'VIDEO':
+            first_media_type = 'VIDEO'
+        elif first_asset and first_asset.file_type == 'IMAGE':
+            first_media_type = 'IMAGE'
+
     if len(media_items) > 1:
         post_type = PostType.CAROUSEL
-    elif requested_type in {PostType.IMAGE, PostType.VIDEO, PostType.REEL, PostType.CAROUSEL}:
-        post_type = requested_type
+    elif first_media_type == 'VIDEO':
+        post_type = requested_type if requested_type in {PostType.REEL, PostType.VIDEO} else PostType.REEL
     else:
-        post_type = PostType.VIDEO if media_items[0].get('media_type') == 'VIDEO' else PostType.IMAGE
+        post_type = PostType.IMAGE
 
     # Step 3: Resolve optional taxonomy location and verified campaign reference
     location_obj = None
