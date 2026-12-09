@@ -288,3 +288,39 @@ class StandardizedWebsiteModuleTests(TestCase):
 
         website = CreatorWebsite.objects.get(creator=self.creator)
         self.assertEqual(website.visitors_count, 1)
+
+    def test_published_portfolio_with_domain_pending_resolves_and_publish_heals_status(self):
+        """
+        Portfolios with is_published=True and status=DOMAIN_PENDING must remain accessible
+        on the platform subdomain/slug, and POST /publish/ transitions status cleanly to PUBLISHED.
+        """
+        website = CreatorWebsite.objects.create(
+            creator=self.creator,
+            subdomain='salu',
+            title='Salu Portfolio',
+            is_published=True,
+            status=WebsiteStatus.DOMAIN_PENDING,
+        )
+
+        # Public resolver & view tracker must serve DOMAIN_PENDING when is_published=True
+        res = self.client.get('/api/v1/public/portfolios/resolve/?slug=salu')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['slug'], 'salu')
+
+        track_res = self.client.post(
+            '/api/v1/public/portfolios/track-view/',
+            {'slug': 'salu'},
+            format='json',
+            HTTP_USER_AGENT='Mozilla/5.0 Chrome/130.0.0.0',
+        )
+        self.assertEqual(track_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(track_res.data['counted'])
+
+        # Calling publish endpoint heals sticky DOMAIN_PENDING status back to PUBLISHED
+        self.client.force_authenticate(user=self.creator_user)
+        pub_res = self.client.post('/api/v1/creator/website/publish/')
+        self.assertEqual(pub_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(pub_res.data['status'], 'PUBLISHED')
+        website.refresh_from_db()
+        self.assertEqual(website.status, WebsiteStatus.PUBLISHED)
+        self.assertTrue(website.is_published)

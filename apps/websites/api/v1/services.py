@@ -37,6 +37,29 @@ BOT_USER_AGENT_PATTERN = re.compile(
 # Deduplication TTL in seconds for approximate portfolio view counting (30 minutes)
 VIEW_TRACK_TTL_SECONDS = 1800
 
+# Website statuses whose platform subdomain remains publicly accessible when is_published=True
+PUBLIC_VISIBLE_WEBSITE_STATUSES = (
+    WebsiteStatus.PUBLISHED,
+    WebsiteStatus.DOMAIN_PENDING,
+    WebsiteStatus.DOMAIN_CONNECTED,
+)
+
+
+def _published_websites_queryset():
+    """
+    Return the shared base queryset for publicly visible, non-suspended creator portfolios.
+    A pending custom domain verification (DOMAIN_PENDING) never takes down the platform subdomain.
+
+    :return: Filtered Django QuerySet of active, published CreatorWebsite rows.
+    """
+    return CreatorWebsite.objects.filter(
+        is_deleted=False,
+        is_published=True,
+        status__in=PUBLIC_VISIBLE_WEBSITE_STATUSES,
+        creator__is_deleted=False,
+        creator__status=ProfileStatus.ACTIVE,
+    )
+
 
 def _build_safe_default_subdomain(creator: CreatorProfile) -> str:
     """
@@ -152,11 +175,15 @@ def publish_creator_website(website: CreatorWebsite) -> CreatorWebsite:
     if website.creator.status != ProfileStatus.ACTIVE:
         raise PermissionDenied("Creator profile must be active before publishing a portfolio.")
 
-    # Step 2: Persist published flags and initial publish timestamp atomically
+    # Step 2: Persist published flags, authoritative status, and initial publish timestamp atomically
+    has_verified_domain = website.domain_records.filter(
+        verification_status=DomainVerificationStatus.VERIFIED,
+        is_deleted=False,
+    ).exists()
+
     with transaction.atomic():
         website.is_published = True
-        if website.status == WebsiteStatus.DRAFT:
-            website.status = WebsiteStatus.PUBLISHED
+        website.status = WebsiteStatus.DOMAIN_CONNECTED if has_verified_domain else WebsiteStatus.PUBLISHED
         if not website.published_at:
             website.published_at = timezone.now()
         website.save(update_fields=['is_published', 'status', 'published_at', 'updated_at'])
@@ -217,7 +244,7 @@ def resolve_public_portfolio(slug: Optional[str] = None, domain: Optional[str] =
     :param domain: Optional incoming HTTP host/domain string.
     :return: Published CreatorWebsite instance with prefetched relations, or None.
     """
-    base_qs = CreatorWebsite.objects.select_related(
+    base_qs = _published_websites_queryset().select_related(
         'creator',
         'creator__primary_location',
         'creator__primary_location__parent',
@@ -227,12 +254,6 @@ def resolve_public_portfolio(slug: Optional[str] = None, domain: Optional[str] =
         'creator__social_accounts__platform',
         'creator__portfolio_items',
         'creator__services',
-    ).filter(
-        is_deleted=False,
-        is_published=True,
-        status__in=[WebsiteStatus.PUBLISHED, WebsiteStatus.DOMAIN_CONNECTED],
-        creator__is_deleted=False,
-        creator__status=ProfileStatus.ACTIVE,
     )
 
     # Step 1: Direct semantic slug resolution
@@ -274,13 +295,8 @@ def track_portfolio_view(slug: str, client_ip: str, user_agent: str) -> Optional
     :return: True if counted, False if skipped/deduped/cache-unavailable, None if not found.
     """
     # Step 1: Verify portfolio exists and is currently published/active
-    website = CreatorWebsite.objects.filter(
+    website = _published_websites_queryset().filter(
         subdomain__iexact=slug.strip().lower(),
-        is_deleted=False,
-        is_published=True,
-        status__in=[WebsiteStatus.PUBLISHED, WebsiteStatus.DOMAIN_CONNECTED],
-        creator__is_deleted=False,
-        creator__status=ProfileStatus.ACTIVE,
     ).only('id', 'subdomain').first()
     if not website:
         return None
