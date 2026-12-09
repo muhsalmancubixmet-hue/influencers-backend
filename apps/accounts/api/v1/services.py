@@ -590,24 +590,51 @@ def _hash_reset_token(raw_token: str) -> str:
     return hashlib.sha256((raw_token or '').strip().encode('utf-8')).hexdigest()
 
 
+def _resolve_reset_portal_label(user: User) -> str:
+    """
+    Resolve human-readable portal title identifying where the account signs in.
+
+    :param user: Target User instance.
+    :return: Friendly portal label string embedded in account recovery emails.
+    """
+    if user.role == UserRole.BUSINESS:
+        return 'Business Suite'
+    if user.role in (UserRole.STAFF, UserRole.SUPER_ADMIN):
+        return 'Admin Control Panel'
+    return 'Creator Hub'
+
+
 def _resolve_reset_portal_base_url(user: User, frontend_base_url: str = '') -> str:
     """
-    Determine a trusted frontend origin for password reset deep links using CORS whitelist checks.
+    Determine a trusted frontend origin for password reset deep links.
+    Redirects cross-portal requests back to the account owner's actual portal when initiated
+    from a mismatched local portal origin, while preserving CORS whitelist protections.
 
-    :param user: Target User instance whose portal URL serves as default fallback.
+    :param user: Target User instance whose portal URL serves as authoritative destination.
     :param frontend_base_url: Client-supplied Origin/Referer URL validated strictly against whitelist.
     :return: Origin-safe base URL string with no trailing slash.
     """
     from django.conf import settings
     from apps.common.ws_auth import is_origin_allowed
 
-    if frontend_base_url and is_origin_allowed(frontend_base_url):
-        return frontend_base_url.strip().rstrip('/')
+    creator_url = getattr(settings, 'CREATOR_HUB_URL', 'http://localhost:8080').rstrip('/')
+    business_url = getattr(settings, 'BUSINESS_PORTAL_URL', 'http://localhost:8083').rstrip('/')
+    admin_url = getattr(settings, 'ADMIN_PORTAL_URL', 'http://localhost:8081').rstrip('/')
+    marketplace_url = getattr(settings, 'MARKETPLACE_URL', 'http://localhost:8082').rstrip('/')
+
+    role_default = creator_url
+    disallowed_origins = {business_url, admin_url, marketplace_url}
     if user.role == UserRole.BUSINESS:
-        return getattr(settings, 'BUSINESS_PORTAL_URL', 'http://localhost:8083').rstrip('/')
-    if user.role in (UserRole.STAFF, UserRole.SUPER_ADMIN):
-        return getattr(settings, 'ADMIN_PORTAL_URL', 'http://localhost:8081').rstrip('/')
-    return getattr(settings, 'CREATOR_HUB_URL', 'http://localhost:8080').rstrip('/')
+        role_default = business_url
+        disallowed_origins = {creator_url, admin_url, marketplace_url}
+    elif user.role in (UserRole.STAFF, UserRole.SUPER_ADMIN):
+        role_default = admin_url
+        disallowed_origins = {creator_url, business_url, marketplace_url}
+
+    clean_origin = (frontend_base_url or '').strip().rstrip('/')
+    if clean_origin and clean_origin not in disallowed_origins and is_origin_allowed(clean_origin):
+        return clean_origin
+    return role_default
 
 
 def _resolve_user_display_name(user: User) -> str:
@@ -703,8 +730,9 @@ def request_password_reset(
             reason=f"Password reset requested for {user.email}",
         )
 
-    # Step 4: Dispatch async reset email containing raw one-time token over origin-validated link
+    # Step 4: Dispatch async reset email containing raw one-time token over role-matched link
     portal_base = _resolve_reset_portal_base_url(user, frontend_base_url)
+    portal_label = _resolve_reset_portal_label(user)
     reset_url = f"{portal_base}/reset-password?token={raw_token}"
     display_name = _resolve_user_display_name(user)
 
@@ -714,6 +742,7 @@ def request_password_reset(
             reset_url,
             PASSWORD_RESET_EXPIRY_MINUTES,
             display_name,
+            portal_label,
         ])
     else:
         try:
@@ -722,6 +751,7 @@ def request_password_reset(
                 reset_url,
                 PASSWORD_RESET_EXPIRY_MINUTES,
                 display_name,
+                portal_label,
             )
         except Exception:
             send_password_reset_email_task.apply(args=[
@@ -729,6 +759,7 @@ def request_password_reset(
                 reset_url,
                 PASSWORD_RESET_EXPIRY_MINUTES,
                 display_name,
+                portal_label,
             ])
 
     return generic_response

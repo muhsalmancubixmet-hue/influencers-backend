@@ -310,7 +310,8 @@ def send_password_reset_email_task(
     email: str,
     reset_url: str,
     expiry_minutes: int = 15,
-    display_name: str = ""
+    display_name: str = "",
+    portal_label: str = "Influencers.com Portal",
 ) -> bool:
     """
     Dispatch a single-use, time-limited password reset email to a Creator, Business, or Staff user.
@@ -320,6 +321,7 @@ def send_password_reset_email_task(
     :param reset_url: Origin-validated HTTPS/localhost reset link embedding the raw one-time token.
     :param expiry_minutes: Token validity duration displayed to the user.
     :param display_name: Optional personalized recipient display name.
+    :param portal_label: Friendly name of the account's target portal (e.g. 'Business Suite').
     :return: True when transactional email dispatch completes without error.
     :raises Exception: Propagates SMTP transport errors to Celery retry backoff.
     """
@@ -330,6 +332,7 @@ def send_password_reset_email_task(
         'reset_url': reset_url,
         'expiry_minutes': expiry_minutes,
         'display_name': display_name,
+        'portal_label': portal_label,
     }
 
     try:
@@ -338,7 +341,7 @@ def send_password_reset_email_task(
         logger.warning(f"Failed to render password_reset.html template: {render_err}.")
         html_content = (
             f"<html><body><h2>Reset Your Password</h2>"
-            f"<p>Click the single-use link below to reset your Influencers.com password "
+            f"<p>Click the single-use link below to reset your <strong>{portal_label}</strong> password "
             f"(expires in {expiry_minutes} minutes):</p>"
             f"<p><a href=\"{reset_url}\">Reset Password</a></p></body></html>"
         )

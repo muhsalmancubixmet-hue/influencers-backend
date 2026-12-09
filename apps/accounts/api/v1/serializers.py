@@ -90,10 +90,22 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                     "detail": "Access forbidden: This administration control panel is strictly restricted to internal staff and super administrators. Influencer and creator accounts must sign in via the Creator Hub."
                 })
             elif normalized_portal == 'creator' and self.user.role != UserRole.CREATOR and not self.user.is_superuser:
+                if self.user.role == UserRole.BUSINESS:
+                    raise serializers.ValidationError({
+                        "detail": "Access forbidden: This portal is strictly restricted to creator accounts. Your email is registered as a Business account — please sign in via the Business Suite.",
+                        "code": "wrong_portal",
+                        "account_portal": "business",
+                    })
                 raise serializers.ValidationError({
                     "detail": "Access forbidden: This portal is strictly restricted to creator accounts."
                 })
             elif normalized_portal == 'business' and self.user.role != UserRole.BUSINESS and not self.user.is_superuser:
+                if self.user.role == UserRole.CREATOR:
+                    raise serializers.ValidationError({
+                        "detail": "Access forbidden: This portal is strictly restricted to business accounts. Your email is registered as a Creator account — please sign in via the Creator Hub.",
+                        "code": "wrong_portal",
+                        "account_portal": "creator",
+                    })
                 raise serializers.ValidationError({
                     "detail": "Access forbidden: This portal is strictly restricted to business accounts."
                 })

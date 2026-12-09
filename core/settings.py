@@ -474,6 +474,7 @@ REST_FRAMEWORK = {
         'anon': '30/minute',
         'user': '120/minute',
         'auth': '5/minute',
+        'password_reset': '5/minute',  # Isolated rate limit for forgot-password requests
         'inquiry': '10/minute',
         'ai': '30/minute',
         'public_feed': '60/minute',

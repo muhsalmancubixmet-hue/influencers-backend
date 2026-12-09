@@ -830,6 +830,89 @@ class CrossPortalSSOAndSavedCreatorTests(TestCase):
         self.assertFalse(t2.data['is_saved'])
         self.assertFalse(ShortlistEntry.objects.filter(shortlist=sl, creator=self.creator).exists())
 
+    def test_wrong_portal_login_hints_only_after_credential_verification(self):
+        """
+        Verify authenticated portal-mismatch responses return structured account_portal redirect hints,
+        while wrong passwords return generic 401 without role enumeration.
+        """
+        # Wrong password for BUSINESS email on creator portal must NOT leak role hint
+        wrong_pw = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'brand_sso@example.com', 'password': 'WrongPassword!', 'portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(wrong_pw.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertNotIn('account_portal', wrong_pw.data)
+
+        # Valid BUSINESS credentials on creator portal reveal target portal safely
+        biz_on_creator = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'brand_sso@example.com', 'password': 'Password#2026!', 'portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(biz_on_creator.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(str(biz_on_creator.data['code'][0]), 'wrong_portal')
+        self.assertEqual(str(biz_on_creator.data['account_portal'][0]), 'business')
+
+        # Valid CREATOR credentials on business portal reveal creator portal safely
+        creator_on_biz = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator_sso@example.com', 'password': 'Password#2026!', 'portal': 'business'},
+            format='json',
+        )
+        self.assertEqual(creator_on_biz.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(str(creator_on_biz.data['code'][0]), 'wrong_portal')
+        self.assertEqual(str(creator_on_biz.data['account_portal'][0]), 'creator')
+
+        # Admin portal restriction never exposes hints to non-staff
+        biz_on_admin = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'brand_sso@example.com', 'password': 'Password#2026!', 'portal': 'admin'},
+            format='json',
+        )
+        self.assertEqual(biz_on_admin.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn('account_portal', biz_on_admin.data)
+
+    def test_password_reset_isolated_throttle_and_email_portal_label(self):
+        """
+        Verify /auth/password/forgot/ uses isolated 'password_reset' throttle scope (not blocked by
+        exhausted login attempts) and routes Business reset emails to Business Suite with portal label.
+        """
+        from django.core import mail
+
+        # Exhaust login 'auth' scope (5 hits)
+        for i in range(5):
+            self.client.post(
+                '/api/v1/auth/token/',
+                {'email': 'nobody@example.com', 'password': f'Bad{i}!'},
+                format='json',
+            )
+        blocked_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'nobody@example.com', 'password': 'BadFinal!'},
+            format='json',
+        )
+        self.assertEqual(blocked_login.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # Password reset still succeeds (isolated 'password_reset' scope) and mentions Business Suite
+        mail.outbox.clear()
+        with override_settings(
+            BUSINESS_PORTAL_URL='http://localhost:8083',
+            CREATOR_HUB_URL='http://localhost:8080',
+            CELERY_TASK_ALWAYS_EAGER=True,
+        ):
+            reset_res = self.client.post(
+                '/api/v1/auth/password/forgot/',
+                {'email': 'brand_sso@example.com'},
+                HTTP_ORIGIN='http://localhost:8080',
+                format='json',
+            )
+            self.assertEqual(reset_res.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('Business Suite', mail.outbox[0].body)
+        self.assertIn('http://localhost:8083/reset-password?token=', mail.outbox[0].body)
+
 
 
 

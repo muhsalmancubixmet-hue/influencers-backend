@@ -540,13 +540,13 @@ class AccountDeleteView(APIView):
 class PasswordResetRequestView(APIView):
     """
     Public password reset link request endpoint supporting Creator, Business, and Staff accounts.
-    AllowAny justified for unauthenticated account recovery; strictly rate-limited via 'auth' throttle scope
-    and returns anti-enumeration responses.
+    AllowAny justified for unauthenticated account recovery; strictly rate-limited via dedicated
+    'password_reset' throttle scope and returns anti-enumeration responses.
     """
 
     permission_classes = [AllowAny]
     throttle_classes = [ScopedRateThrottle]
-    throttle_scope = 'auth'
+    throttle_scope = 'password_reset'
 
     def post(self, request, *args, **kwargs):
         """
