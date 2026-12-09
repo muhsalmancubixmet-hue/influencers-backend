@@ -544,5 +544,26 @@ class AiAssistantProxyTests(TestCase):
         self.assertIn('Kalyan Silks', res_pitch.data['text'])
 
 
+class RunserverAndASGISafetyTests(TestCase):
+    """
+    Regression checks ensuring USE_DAPHNE_RUNSERVER defaults False so `manage.py runserver`
+    uses Django's WSGI dev reloader cleanly while ASGI Channels routing stays intact.
+    """
+
+    def test_daphne_runserver_is_opt_in_and_asgi_application_remains_valid(self) -> None:
+        """
+        Verify Daphne is excluded from default INSTALLED_APPS when USE_DAPHNE_RUNSERVER is unset,
+        while core.asgi.application retains http and websocket ProtocolTypeRouter mappings.
+        """
+        from django.conf import settings
+        from core.asgi import application
+
+        self.assertFalse(settings.USE_DAPHNE_RUNSERVER)
+        self.assertNotIn('daphne', settings.INSTALLED_APPS)
+        self.assertIn('channels', settings.INSTALLED_APPS)
+        self.assertIn('http', application.application_mapping)
+        self.assertIn('websocket', application.application_mapping)
+
+
 
 

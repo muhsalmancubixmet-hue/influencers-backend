@@ -70,9 +70,15 @@ if not DEBUG:
 
 # Application definition
 
+# Opt-in flag for Daphne's `manage.py runserver` override (`USE_DAPHNE_RUNSERVER=True`).
+# Defaults to False so `manage.py runserver` uses Django's WSGI dev reloader and avoids
+# Windows/Python 3.13 StatReloader thread shutdown crashes (`cannot schedule new futures
+# after interpreter shutdown`), while `core.asgi:application` for Daphne CLI remains intact.
+USE_DAPHNE_RUNSERVER = os.environ.get('USE_DAPHNE_RUNSERVER', 'False').lower() in ('true', '1', 'yes')
+
 INSTALLED_APPS = [
-    # Daphne ASGI server must come before django.contrib.staticfiles
-    'daphne',
+    # Daphne ASGI server must come before django.contrib.staticfiles when enabled
+    *(['daphne'] if USE_DAPHNE_RUNSERVER else []),
 
     'django.contrib.admin',
     'django.contrib.auth',
