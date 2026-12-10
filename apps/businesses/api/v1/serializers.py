@@ -1,3 +1,7 @@
+from typing import Optional
+from django.core.validators import URLValidator
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from rest_framework import serializers
 
 from apps.businesses.models import (
@@ -11,10 +15,38 @@ from apps.businesses.models import (
 from apps.taxonomies.api.v1.serializers import LocationSerializer
 
 
+def _validate_business_handle(value: str, instance: Optional[BusinessProfile] = None) -> str:
+    """
+    Validate format and case-insensitive uniqueness of a brand @handle.
+
+    :param value: Candidate handle submitted by business owner.
+    :param instance: Existing BusinessProfile excluded from uniqueness query, if any.
+    :return: Normalized lowercase handle string.
+    :raises serializers.ValidationError: If characters are invalid or handle is taken.
+    """
+    import re
+    clean = (value or '').strip().lstrip('@').lower()
+    if not clean:
+        return clean
+    if not re.match(r'^[a-z0-9._-]{3,60}$', clean):
+        raise serializers.ValidationError(
+            'Handle must be 3-60 characters containing only letters, numbers, dots, underscores, or hyphens.'
+        )
+    qs = BusinessProfile.objects.filter(handle__iexact=clean)
+    if instance:
+        qs = qs.exclude(pk=instance.pk)
+    if qs.exists():
+        raise serializers.ValidationError('This brand handle is already taken.')
+    return clean
+
+
 class BusinessProfileSerializer(serializers.ModelSerializer):
     """Detailed serializer for business profile."""
     email = serializers.EmailField(source='user.email', read_only=True)
     hq_location_details = LocationSerializer(source='hq_location', read_only=True)
+    subscription_plan = serializers.SerializerMethodField(read_only=True)
+    website = serializers.SerializerMethodField(read_only=True)
+    location = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = BusinessProfile
@@ -26,6 +58,8 @@ class BusinessProfileSerializer(serializers.ModelSerializer):
             'business_type',
             'hq_location',
             'hq_location_details',
+            'location',
+            'website',
             'contact_name',
             'contact_email',
             'contact_phone',
@@ -34,33 +68,74 @@ class BusinessProfileSerializer(serializers.ModelSerializer):
             'tax_id',
             'verification_status',
             'status',
+            'subscription_plan',
             'notification_preferences',
             'created_at'
         ]
-        read_only_fields = ['id', 'email', 'created_at']
+        read_only_fields = ['id', 'email', 'subscription_plan', 'website', 'location', 'created_at']
+
+    def get_subscription_plan(self, obj: BusinessProfile) -> str:
+        """
+        Resolve the brand's current active or trialing subscription plan title.
+
+        :param obj: BusinessProfile instance.
+        :return: Active plan name (e.g. 'Pro', 'Enterprise') or 'Free'.
+        """
+        from apps.billing.models import Subscription, SubscriptionStatus
+        sub = (
+            Subscription.objects.filter(
+                user=obj.user,
+                is_deleted=False,
+                status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+            )
+            .select_related('plan')
+            .order_by('-created_at')
+            .first()
+        )
+        if sub and sub.plan:
+            return sub.plan.name
+        return 'Free'
+
+    def get_website(self, obj: BusinessProfile) -> str:
+        """
+        Read saved corporate website URL from profile preferences metadata.
+
+        :param obj: BusinessProfile instance.
+        :return: Website URL string or empty string.
+        """
+        prefs = obj.notification_preferences if isinstance(obj.notification_preferences, dict) else {}
+        extras = prefs.get('profile_extras') if isinstance(prefs.get('profile_extras'), dict) else {}
+        if extras.get('website'):
+            return str(extras['website'])
+        verif = prefs.get('verification_submission') if isinstance(prefs.get('verification_submission'), dict) else {}
+        return str(verif.get('official_website') or '')
+
+    def get_location(self, obj: BusinessProfile) -> str:
+        """
+        Compile displayable headquarters location string with free-text fallback.
+
+        :param obj: BusinessProfile instance.
+        :return: Human-readable location label.
+        """
+        prefs = obj.notification_preferences if isinstance(obj.notification_preferences, dict) else {}
+        extras = prefs.get('profile_extras') if isinstance(prefs.get('profile_extras'), dict) else {}
+        if extras.get('location'):
+            return str(extras['location'])
+        if obj.hq_location:
+            loc = obj.hq_location
+            country = 'India' if loc.country_code == 'IN' else (loc.country_code or '')
+            parts = [p for p in [loc.name, country] if p]
+            return ', '.join(parts)
+        return ''
 
     def validate_handle(self, value: str) -> str:
         """
-        Validate format and case-insensitive uniqueness of a brand @handle.
+        Validate format and uniqueness of submitted brand @handle.
 
-        :param value: Candidate handle submitted by business owner.
-        :return: Normalized lowercase handle string.
-        :raises serializers.ValidationError: If characters are invalid or handle is taken.
+        :param value: Candidate handle string.
+        :return: Normalized lowercase handle.
         """
-        import re
-        clean = (value or '').strip().lstrip('@').lower()
-        if not clean:
-            return clean
-        if not re.match(r'^[a-z0-9._-]{3,60}$', clean):
-            raise serializers.ValidationError(
-                'Handle must be 3-60 characters containing only letters, numbers, dots, underscores, or hyphens.'
-            )
-        qs = BusinessProfile.objects.filter(handle__iexact=clean)
-        if self.instance:
-            qs = qs.exclude(pk=self.instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError('This brand handle is already taken.')
-        return clean
+        return _validate_business_handle(value, self.instance)
 
 
 class AdminBusinessListSerializer(serializers.ModelSerializer):
@@ -200,14 +275,32 @@ class BusinessRegistrationSerializer(serializers.Serializer):
 class BusinessProfileUpdateSerializer(serializers.ModelSerializer):
     """
     Payload contract for updating brand profile attributes.
-    Restricted to authenticated business owners.
+    Restricted to authenticated business owners; merges nested preference keys safely.
     """
+    website = serializers.CharField(
+        max_length=500,
+        required=False,
+        allow_blank=True,
+        write_only=True,
+        help_text="Corporate website URL stored under profile_extras metadata."
+    )
+    location = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+        write_only=True,
+        help_text="City/country display label resolved to hq_location when matched."
+    )
+
     class Meta:
         model = BusinessProfile
         fields = [
             'company_name',
+            'handle',
             'business_type',
             'hq_location',
+            'location',
+            'website',
             'contact_name',
             'contact_email',
             'contact_phone',
@@ -216,6 +309,93 @@ class BusinessProfileUpdateSerializer(serializers.ModelSerializer):
             'tax_id',
             'notification_preferences'
         ]
+
+    def validate_handle(self, value: str) -> str:
+        """
+        Validate format and uniqueness of submitted brand @handle.
+
+        :param value: Candidate handle string.
+        :return: Normalized lowercase handle.
+        """
+        return _validate_business_handle(value, self.instance)
+
+    def validate_website(self, value: str) -> str:
+        """
+        Sanitize and validate corporate website URL using http/https schemes only.
+
+        :param value: Submitted website URL string.
+        :return: Normalized valid URL or empty string.
+        :raises serializers.ValidationError: If the URL scheme or syntax is invalid.
+        """
+        clean = (value or '').strip()
+        if not clean:
+            return ''
+        if '://' not in clean:
+            clean = f'https://{clean}'
+        validator = URLValidator(schemes=['http', 'https'])
+        try:
+            validator(clean)
+        except DjangoValidationError:
+            raise serializers.ValidationError('Enter a valid http:// or https:// website URL.')
+        return clean
+
+    def update(self, instance: BusinessProfile, validated_data: dict) -> BusinessProfile:
+        """
+        Persist brand profile updates atomically without clobbering sibling JSON metadata.
+
+        :param instance: Target BusinessProfile record.
+        :param validated_data: Sanitized serializer payload.
+        :return: Saved BusinessProfile instance.
+        """
+        from apps.businesses.api.v1.views import _resolve_location
+
+        website = validated_data.pop('website', None)
+        location_str = validated_data.pop('location', None)
+        incoming_prefs = validated_data.pop('notification_preferences', None)
+        explicit_hq_provided = 'hq_location' in validated_data
+
+        with transaction.atomic():
+            # Step 1: Merge notification toggles while preserving metadata keys like verification_submission & profile_extras
+            merged_prefs = dict(instance.notification_preferences or {})
+            if isinstance(incoming_prefs, dict):
+                for key, val in incoming_prefs.items():
+                    if key in ('profile_extras', 'verification_submission') and isinstance(val, dict):
+                        nested = dict(merged_prefs.get(key) or {})
+                        nested.update(val)
+                        merged_prefs[key] = nested
+                    else:
+                        merged_prefs[key] = val
+
+            extras = dict(merged_prefs.get('profile_extras') or {})
+            extras_changed = False
+
+            if website is not None:
+                extras['website'] = website
+                extras_changed = True
+
+            if location_str is not None:
+                clean_loc = location_str.strip()
+                extras['location'] = clean_loc
+                extras_changed = True
+                if not explicit_hq_provided:
+                    instance.hq_location = _resolve_location(clean_loc) if clean_loc else None
+            elif explicit_hq_provided and 'location' in extras:
+                extras.pop('location', None)
+                extras_changed = True
+
+            if extras_changed:
+                merged_prefs['profile_extras'] = extras
+
+            instance.notification_preferences = merged_prefs
+
+            # Step 2: Apply remaining direct scalar fields safely (skip empty handle overwrites)
+            for attr, val in validated_data.items():
+                if attr == 'handle' and not val:
+                    continue
+                setattr(instance, attr, val)
+
+            instance.save()
+            return instance
 
 
 class BusinessVerificationApplySerializer(serializers.Serializer):

@@ -400,3 +400,73 @@ class BusinessHardeningRegressionTests(TestCase):
         req.refresh_from_db()
         self.assertTrue(req.is_deleted)
 
+    def test_business_profile_contract_persists_website_location_handle_and_plan(self) -> None:
+        """BusinessProfile PATCH persists website/location/handle, preserves metadata, and reports active plan."""
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.billing.models import Plan, PlanAudience, Subscription, SubscriptionStatus
+
+        self.client.force_authenticate(user=self.biz_user)
+
+        # Free baseline
+        baseline_res = self.client.get('/api/v1/business/profile/')
+        self.assertEqual(baseline_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(baseline_res.data['subscription_plan'], 'Free')
+
+        # Active paid subscription should surface on BusinessProfileSerializer
+        pro_plan = Plan.objects.create(
+            name='Pro Brand',
+            audience=PlanAudience.BUSINESS,
+            price_cents=499900,
+            currency='INR',
+        )
+        Subscription.objects.create(
+            user=self.biz_user,
+            plan=pro_plan,
+            status=SubscriptionStatus.ACTIVE,
+            start_date=timezone.now(),
+            current_period_end=timezone.now() + timedelta(days=30),
+        )
+
+        # Save website, location, and handle from Business Profile page
+        patch_profile = self.client.patch(
+            '/api/v1/business/profile/',
+            {
+                'company_name': 'Kayal Foods',
+                'handle': 'kayal_foods',
+                'website': 'kayalfoods.in',
+                'location': 'Kochi, India',
+            },
+            format='json',
+        )
+        self.assertEqual(patch_profile.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_profile.data['company_name'], 'Kayal Foods')
+        self.assertEqual(patch_profile.data['handle'], 'kayal_foods')
+        self.assertEqual(patch_profile.data['website'], 'https://kayalfoods.in')
+        self.assertEqual(patch_profile.data['location'], 'Kochi, India')
+        self.assertEqual(patch_profile.data['subscription_plan'], 'Pro Brand')
+
+        # Saving notification toggles from Settings must not erase website or location metadata
+        patch_settings = self.client.patch(
+            '/api/v1/business/profile/',
+            {
+                'company_name': 'Kayal Kitchen',
+                'notification_preferences': {'messages': False, 'applications': True},
+            },
+            format='json',
+        )
+        self.assertEqual(patch_settings.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_settings.data['company_name'], 'Kayal Kitchen')
+        self.assertEqual(patch_settings.data['website'], 'https://kayalfoods.in')
+        self.assertEqual(patch_settings.data['location'], 'Kochi, India')
+        self.assertFalse(patch_settings.data['notification_preferences']['messages'])
+
+        # Invalid URL scheme must fail validation cleanly
+        bad_url_res = self.client.patch(
+            '/api/v1/business/profile/',
+            {'website': 'javascript:alert(1)'},
+            format='json',
+        )
+        self.assertEqual(bad_url_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+
