@@ -158,10 +158,16 @@ def record_audit_log(
     user_agent = ''
 
     if request is not None:
+        from django.conf import settings
+        num_proxies = int(getattr(settings, 'NUM_PROXIES', 0) or 0)
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip_address = x_forwarded_for.split(',')[0].strip()
+        if x_forwarded_for and num_proxies > 0:
+            # Extract client IP skipping trusted upstream proxy hops from the right
+            parts = [p.strip() for p in x_forwarded_for.split(',') if p.strip()]
+            idx = max(0, len(parts) - num_proxies)
+            ip_address = parts[idx] if parts else request.META.get('REMOTE_ADDR')
         else:
+            # Never trust spoofable X-Forwarded-For when no upstream proxies are configured
             ip_address = request.META.get('REMOTE_ADDR')
         user_agent = request.META.get('HTTP_USER_AGENT', '')[:500]
 

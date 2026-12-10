@@ -172,7 +172,10 @@ def moderate_campaign(
         if is_featured is not None:
             campaign.is_featured = is_featured
         if status:
-            campaign.status = status
+            norm_status = str(status).strip().upper()
+            if norm_status not in CampaignStatus.values:
+                raise ValidationError(f"Invalid campaign status '{status}'.")
+            campaign.status = norm_status
 
         campaign.save()
 
@@ -207,8 +210,12 @@ def moderate_requirement(
     except (Requirement.DoesNotExist, ValueError, ValidationError):
         raise ValidationError(f"Requirement '{requirement_id}' not found.")
 
+    if not status or str(status).strip().upper() not in RequirementStatus.values:
+        raise ValidationError(f"Invalid requirement status '{status}'.")
+    norm_status = str(status).strip().upper()
+
     with transaction.atomic():
-        req.status = status
+        req.status = norm_status
         req.save(update_fields=['status', 'updated_at'])
 
         if admin_user:

@@ -8,6 +8,7 @@ from apps.social_feed.api.v1.views import (
     CollabInboxListView,
     CollabInviteRespondView,
     FeedMediaPresignView,
+    FeedMediaRegisterView,
     FeedMediaUploadView,
     MentionSearchView,
     PublicBusinessShowcaseView,
@@ -29,6 +30,7 @@ urlpatterns = [
     # Authenticated media upload (Images up to 15 MB, Videos up to 150 MB unrestricted duration)
     path('posts/media/upload/', FeedMediaUploadView.as_view(), name='posts_media_upload'),
     path('posts/media/presign/', FeedMediaPresignView.as_view(), name='posts_media_presign'),
+    path('posts/media/register/', FeedMediaRegisterView.as_view(), name='posts_media_register'),
 
     # Authenticated Creator & Business post publishing, collab inbox, and bookmarks
     path('posts/', SocialPostListCreateView.as_view(), name='social_posts_list_create'),

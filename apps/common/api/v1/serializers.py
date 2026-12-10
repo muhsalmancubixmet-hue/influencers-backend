@@ -9,6 +9,8 @@ from apps.common.models import (
     MediaAsset,
     SupportTicket,
     TicketMessage,
+    TicketStatus,
+    TicketPriority,
     AuditLog,
     Notification
 )
@@ -176,6 +178,28 @@ class SupportTicketSerializer(serializers.ModelSerializer):
 
     def get_status(self, obj):
         return (obj.status or "open").lower().replace("_", " ")
+
+
+class AdminSupportTicketUpdateSerializer(serializers.Serializer):
+    """
+    Writable administrative payload contract for updating support ticket status,
+    priority, or assigned staff member.
+    """
+    status = serializers.ChoiceField(choices=TicketStatus.choices, required=False)
+    priority = serializers.ChoiceField(choices=TicketPriority.choices, required=False)
+    assignee_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def to_internal_value(self, data):
+        """Normalize lowercase client status/priority labels cleanly before choice validation."""
+        mutable = dict(data) if isinstance(data, dict) else {}
+        if isinstance(mutable.get('status'), str):
+            mutable['status'] = mutable['status'].strip().upper().replace(' ', '_')
+        if isinstance(mutable.get('priority'), str):
+            mutable['priority'] = mutable['priority'].strip().upper()
+        if 'assignee' in mutable and 'assignee_id' not in mutable:
+            assignee_val = mutable.get('assignee')
+            mutable['assignee_id'] = assignee_val if assignee_val not in ('', 'Unassigned') else None
+        return super().to_internal_value(mutable)
 
 
 

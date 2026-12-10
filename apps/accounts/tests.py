@@ -914,6 +914,88 @@ class CrossPortalSSOAndSavedCreatorTests(TestCase):
         self.assertIn('http://localhost:8083/reset-password?token=', mail.outbox[0].body)
 
 
+class MfaAndSecurityRegressionTests(TestCase):
+    """
+    Regression tests for server-side Email-OTP MFA enforcement, password validation, and account logout/deletion.
+    """
+
+    def setUp(self) -> None:
+        from django.core.cache import cache
+        from rest_framework.test import APIClient
+
+        cache.clear()
+        self.client = APIClient()
+        self.staff_user = User.objects.create_user(
+            username='mfa_staff',
+            email='mfa_staff@influencers.com',
+            password='StrongMfaPassword#2026!',
+            role=UserRole.STAFF,
+            is_staff=True,
+            is_active=True,
+            mfa_enabled=True,
+        )
+
+    def test_mfa_enabled_login_requires_otp_before_issuing_tokens(self) -> None:
+        """Users with mfa_enabled=True receive mfa_required+mfa_token on login and real JWTs only after OTP verify."""
+        import re
+        from django.core import mail
+
+        mail.outbox.clear()
+        login_res = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'mfa_staff@influencers.com', 'password': 'StrongMfaPassword#2026!', 'portal': 'admin'},
+            format='json',
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(login_res.data['mfa_required'])
+        self.assertIn('mfa_token', login_res.data)
+        self.assertNotIn('access', login_res.data)
+        self.assertEqual(len(mail.outbox), 1)
+
+        match = re.search(r'(\d{6})', mail.outbox[0].body)
+        self.assertIsNotNone(match)
+        otp_code = match.group(1)
+
+        # Wrong OTP rejected
+        bad_verify = self.client.post(
+            '/api/v1/auth/mfa/verify/',
+            {'mfa_token': login_res.data['mfa_token'], 'code': '000000'},
+            format='json',
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Correct OTP succeeds and returns real JWT tokens
+        good_verify = self.client.post(
+            '/api/v1/auth/mfa/verify/',
+            {'mfa_token': login_res.data['mfa_token'], 'code': otp_code},
+            format='json',
+        )
+        self.assertEqual(good_verify.status_code, status.HTTP_200_OK)
+        self.assertIn('access', good_verify.data)
+        self.assertIn('refresh', good_verify.data)
+
+        # Replay of spent mfa_token rejected
+        replay = self.client.post(
+            '/api/v1/auth/mfa/verify/',
+            {'mfa_token': login_res.data['mfa_token'], 'code': otp_code},
+            format='json',
+        )
+        self.assertEqual(replay.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_creator_registration_enforces_django_password_validators(self) -> None:
+        """Creator registration rejects common passwords when user supplies a custom password."""
+        res = self.client.post(
+            '/api/v1/auth/creator/register/',
+            {
+                'email': 'weak_creator@example.com',
+                'username': 'weakcreator99',
+                'password': 'password123',
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+
 
 
 

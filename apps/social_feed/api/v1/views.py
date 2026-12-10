@@ -173,6 +173,58 @@ class FeedMediaPresignView(APIView):
         return Response(payload, status=status.HTTP_200_OK)
 
 
+class FeedMediaRegisterView(APIView):
+    """
+    Register an S3/R2 presigned direct-PUT uploaded media object as a verified MediaAsset record.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        """
+        Validate uploaded object metadata and register MediaAsset owned by request.user.
+
+        :param request: Authenticated POST with cdn_url, file_name, mime_type, file_size_bytes.
+        :return: 201 Created JSON with media_asset_id, url, media_type, and file_size_bytes.
+        """
+        from django.conf import settings
+        from apps.common.models import MediaAsset
+
+        cdn_url = str(request.data.get('cdn_url') or request.data.get('url') or '').strip()
+        file_name = str(request.data.get('file_name') or 'upload.bin').strip()[:200]
+        mime_type = str(request.data.get('mime_type') or request.data.get('content_type') or 'application/octet-stream').strip()[:100]
+        try:
+            file_size_bytes = max(1, int(request.data.get('file_size_bytes') or 1))
+        except (ValueError, TypeError):
+            return Response({'detail': 'Invalid file_size_bytes.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        allowed_prefix = getattr(settings, 'MEDIA_URL', '/media/')
+        if not cdn_url or (not cdn_url.startswith('https://') and not cdn_url.startswith(allowed_prefix)):
+            return Response({'detail': 'Invalid media CDN URL.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        file_type = 'VIDEO' if mime_type.startswith('video/') else 'IMAGE'
+        asset = MediaAsset.objects.create(
+            uploader=request.user,
+            file_name=file_name,
+            file_type=file_type,
+            file_size_bytes=file_size_bytes,
+            cdn_url=cdn_url,
+            mime_type=mime_type,
+        )
+        return Response(
+            {
+                'id': str(asset.id),
+                'media_asset_id': str(asset.id),
+                'url': asset.cdn_url,
+                'file_name': asset.file_name,
+                'media_type': file_type,
+                'file_type': asset.file_type,
+                'file_size_bytes': asset.file_size_bytes,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
 class SocialPostListCreateView(APIView):
     """
     Authenticated endpoint for Creator Hub & Business Suite users to list their authored/collab posts
@@ -239,7 +291,9 @@ class SocialPostDetailView(APIView):
         :return: 200 OK serialized SocialPost or 404 Not Found.
         """
         post = _base_post_queryset().filter(id=pk).filter(
-            Q(author_user=request.user) | Q(collaborators__target_user=request.user) | Q(is_public=True)
+            Q(author_user=request.user)
+            | Q(collaborators__target_user=request.user)
+            | (Q(is_public=True) & ~Q(moderation_status=PostModerationStatus.REMOVED))
         ).distinct().first()
         if not post:
             return Response({'detail': 'Post not found.'}, status=status.HTTP_404_NOT_FOUND)

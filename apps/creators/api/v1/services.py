@@ -453,10 +453,26 @@ def get_public_creators(filters: Dict[str, Any]):
             social_accounts__is_deleted=False
         )
 
-    # Step 7: Spoken or content language
+    # Step 7: Spoken or content language (CreatorLanguage stores ISO language_code)
     language = filters.get('language')
     if language:
-        qs = qs.filter(languages__language_name__iexact=language)
+        lang_clean = str(language).strip().lower()
+        lang_alias_map = {
+            'english': 'en',
+            'malayalam': 'ml',
+            'hindi': 'hi',
+            'tamil': 'ta',
+            'arabic': 'ar',
+            'kannada': 'kn',
+            'telugu': 'te',
+            'spanish': 'es',
+            'french': 'fr',
+        }
+        code = lang_alias_map.get(lang_clean, lang_clean[:10])
+        qs = qs.filter(
+            languages__language_code__iexact=code,
+            languages__is_deleted=False,
+        )
 
     # Step 8: Verification, availability, and remote collaboration preferences
     if filters.get('verified') in [True, 'true', '1']:
@@ -696,8 +712,9 @@ def generate_creator_media_kit_pdf(creator: CreatorProfile) -> bytes:
     story.append(Paragraph(f"@{creator.handle}", handle_style))
     story.append(Spacer(1, 6))
 
-    location_str = getattr(creator, 'full_location', None) or getattr(creator, 'location_text', None) or (creator.location.name if getattr(creator, 'location', None) else None) or "Kerala, India"
-    cat_list = [c.category.name for c in creator.categories.all() if c.category] if hasattr(creator, 'categories') else []
+    loc = getattr(creator, 'primary_location', None)
+    location_str = loc.full_path if loc else "Worldwide"
+    cat_list = [c.category.name for c in creator.categories.filter(is_deleted=False) if c.category] if hasattr(creator, 'categories') else []
     cat_str = ", ".join(cat_list) if cat_list else "Content Creator"
     story.append(Paragraph(f"<b>Category:</b> {cat_str} &nbsp;|&nbsp; <b>Location:</b> {location_str}", meta_style))
     story.append(Spacer(1, 10))
@@ -708,11 +725,19 @@ def generate_creator_media_kit_pdf(creator: CreatorProfile) -> bytes:
 
     story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor('#E2E8F0'), spaceAfter=12))
 
-    # 3. Key Metrics Table
+    # 3. Key Metrics Table (derived from live SocialAccounts and CreatorServices)
     story.append(Paragraph("Key Reach & Performance", section_heading))
-    followers = getattr(creator, 'followers_count', 0) or 0
-    engagement = getattr(creator, 'engagement_rate', 0.0) or 0.0
-    starting_price = getattr(creator, 'min_service_price', 0) or 0
+    active_socials = list(creator.social_accounts.filter(is_deleted=False)) if hasattr(creator, 'social_accounts') else []
+    followers = sum(int(acc.followers_count or 0) for acc in active_socials)
+    eng_values = [float(acc.engagement_rate) for acc in active_socials if acc.engagement_rate]
+    engagement = (sum(eng_values) / len(eng_values)) if eng_values else 0.0
+    min_svc = (
+        creator.services.filter(is_deleted=False, is_active=True, starting_price_cents__gt=0)
+        .order_by('starting_price_cents')
+        .first()
+        if hasattr(creator, 'services') else None
+    )
+    starting_price = int((min_svc.starting_price_cents or 0) / 100) if min_svc else 0
 
     metrics_data = [
         ["Total Reach", "Engagement Rate", "Starting Price", "Platform Partner"],
@@ -841,13 +866,9 @@ def request_creator_media_kit(slug_or_handle: str, validated_data: dict) -> dict
                 pdf_path
             )
         except Exception:
-            # Fallback direct/synchronous call if Celery broker is offline
-            send_media_kit_email_task(
-                None,
-                str(creator.id),
-                requester_email,
-                requester_name,
-                pdf_path
+            # Fallback direct/synchronous Celery invocation if broker is offline
+            send_media_kit_email_task.apply(
+                args=[str(creator.id), requester_email, requester_name, pdf_path]
             )
     except Exception:
         pass
@@ -882,11 +903,13 @@ def get_creator_analytics_summary(creator: CreatorProfile) -> dict:
     from django.db.models import Sum
     from datetime import date, timedelta
 
-    # 1. Total Profile Views & Portfolio Metrics
+    # 1. Total Profile Views, Website Visitors & Portfolio Metrics
     portfolio_qs = creator.portfolio_items.filter(is_deleted=False)
     portfolio_views_agg = portfolio_qs.aggregate(total_views=Sum('views_count'))
     portfolio_views = portfolio_views_agg['total_views'] or 0
-    profile_views = getattr(creator, 'views_count', 0) or portfolio_views or 0
+    website_obj = getattr(creator, 'website', None)
+    website_visitors = int(website_obj.visitors_count or 0) if (website_obj and not website_obj.is_deleted) else 0
+    profile_views = portfolio_views + website_visitors
 
     # 2. Inquiry Pipeline Counters
     inquiries_qs = getattr(creator, 'inquiries_received', Inquiry.objects.filter(creator=creator)).filter(is_deleted=False)
@@ -916,24 +939,25 @@ def get_creator_analytics_summary(creator: CreatorProfile) -> dict:
         for p in portfolio_qs.order_by('-views_count')[:5]
     ]
 
-    # 6. Weekly 7-day daily chart distribution
+    # 6. Weekly 7-day daily activity derived from real dated inquiries and portfolio items
     today = date.today()
     days_map = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     chart_data = []
     for i in range(6, -1, -1):
         d = today - timedelta(days=i)
         day_label = days_map[d.weekday()]
-        day_views = max(0, int(profile_views / 7)) if profile_views > 0 else 0
+        day_inquiries = inquiries_qs.filter(created_at__date=d).count()
+        day_portfolio = portfolio_qs.filter(created_at__date=d).aggregate(total=Sum('views_count'))['total'] or 0
         chart_data.append({
             'day': day_label,
             'date': d.isoformat(),
-            'views': day_views,
-            'visitors': max(0, int(day_views * 0.4))
+            'views': int(day_portfolio),
+            'visitors': int(day_inquiries),
         })
 
     return {
         'profile_views': profile_views,
-        'website_visitors': max(0, int(profile_views * 0.35)),
+        'website_visitors': website_visitors,
         'portfolio_views': portfolio_views,
         'total_inquiries': total_inquiries,
         'new_inquiries': new_inquiries,
@@ -945,11 +969,7 @@ def get_creator_analytics_summary(creator: CreatorProfile) -> dict:
         'services_count': services_count,
         'top_portfolio': top_portfolio,
         'chart_data': chart_data,
-        'traffic_sources': [
-            {'source': 'Direct', 'percentage': '48%'},
-            {'source': 'Instagram', 'percentage': '32%'},
-            {'source': 'Google Search', 'percentage': '20%'},
-        ]
+        'traffic_sources': [],
     }
 
 

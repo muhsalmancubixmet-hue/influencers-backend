@@ -324,3 +324,69 @@ class StandardizedWebsiteModuleTests(TestCase):
         website.refresh_from_db()
         self.assertEqual(website.status, WebsiteStatus.PUBLISHED)
         self.assertTrue(website.is_published)
+
+
+class DomainVerificationHardeningTests(TestCase):
+    """
+    Regression checks verifying live DNS probe non-simulation behavior and FQDN serializer validation.
+    """
+
+    def setUp(self) -> None:
+        from rest_framework.test import APIClient
+        from apps.creators.models import CreatorProfile
+
+        self.client = APIClient()
+        self.admin = User.objects.create_superuser(
+            username='dom_admin',
+            email='dom_admin@influencers.com',
+            password='StrongDomainPass#2026!',
+        )
+        self.creator_user = User.objects.create_user(
+            username='dom_creator',
+            email='dom_creator@example.com',
+            password='StrongDomainPass#2026!',
+            role=UserRole.CREATOR,
+        )
+        self.creator = CreatorProfile.objects.create(
+            user=self.creator_user,
+            handle='domcreator',
+            display_name='Dom Creator',
+        )
+        self.site = CreatorWebsite.objects.create(
+            creator=self.creator,
+            title='Dom Creator',
+            subdomain='domcreator',
+        )
+
+    def test_connect_custom_domain_rejects_invalid_and_internal_domains(self) -> None:
+        """ConnectCustomDomainSerializer rejects localhost, IPs, and influencers.com domains."""
+        from apps.websites.api.v1.serializers import ConnectCustomDomainSerializer
+
+        bad_inputs = ['localhost', '127.0.0.1', 'sub.influencers.com', 'not a domain!']
+        for domain in bad_inputs:
+            ser = ConnectCustomDomainSerializer(data={'domain': domain})
+            self.assertFalse(ser.is_valid(), f"Expected '{domain}' to fail validation")
+
+        good_ser = ConnectCustomDomainSerializer(data={'domain': 'https://Studio.Example.com/'})
+        self.assertTrue(good_ser.is_valid())
+        self.assertEqual(good_ser.validated_data['domain'], 'studio.example.com')
+
+    def test_admin_domain_verify_does_not_simulate_by_default(self) -> None:
+        """AdminDomainVerifyView defaults simulated=False and executes real resolver path."""
+        from unittest.mock import patch
+        from apps.websites.models import DomainRecord, DomainVerificationStatus
+
+        rec = DomainRecord.objects.create(
+            website=self.site,
+            domain='nonexistent-unverified-example.invalid',
+            dns_txt_token='verify=dom-abc123',
+        )
+        self.client.force_authenticate(user=self.admin)
+        with patch(
+            'apps.websites.services._resolve_live_dns_records',
+            return_value={'a': None, 'cname': None, 'txt': None},
+        ) as mock_probe:
+            res = self.client.post(f'/api/v1/admin/domains/{rec.id}/verify-dns/', {}, format='json')
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            mock_probe.assert_called_once()
+            self.assertEqual(res.data['verification_status'], DomainVerificationStatus.FAILED)

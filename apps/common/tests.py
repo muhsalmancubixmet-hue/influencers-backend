@@ -565,5 +565,108 @@ class RunserverAndASGISafetyTests(TestCase):
         self.assertIn('websocket', application.application_mapping)
 
 
+class AuditSecurityAndIdorRegressionTests(TestCase):
+    """
+    Regression checks for NotificationMarkReadView IDOR protection, record_audit_log IP trust,
+    AdminSupportTicketDetailView updates, and AI quota preservation on unconfigured Gemini fallback.
+    """
+
+    def setUp(self) -> None:
+        from django.core.cache import cache
+        from rest_framework.test import APIClient
+
+        cache.clear()
+        self.client = APIClient()
+        self.owner = User.objects.create_user(
+            username='notif_owner',
+            email='notif_owner@example.com',
+            password='StrongPassword#2026!',
+            role=UserRole.CREATOR,
+        )
+        self.attacker = User.objects.create_user(
+            username='notif_attacker',
+            email='notif_attacker@example.com',
+            password='StrongPassword#2026!',
+            role=UserRole.CREATOR,
+        )
+        self.admin = User.objects.create_superuser(
+            username='support_admin',
+            email='support_admin@influencers.com',
+            password='StrongPassword#2026!',
+        )
+
+    def test_notification_mark_read_blocks_cross_user_idor(self) -> None:
+        """A user cannot mark another user's private notification read."""
+        from rest_framework import status
+        from apps.common.models import Notification, NotificationKind, NotificationStatus
+
+        priv_notif = Notification.objects.create(
+            recipient=self.owner,
+            title='Private Payout',
+            message='Secret payout note',
+            kind=NotificationKind.SYSTEM,
+            status=NotificationStatus.SENT,
+        )
+        self.client.force_authenticate(user=self.attacker)
+        res = self.client.patch(f'/api/v1/creator/notifications/{priv_notif.id}/read/')
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+        priv_notif.refresh_from_db()
+        self.assertFalse(priv_notif.is_read)
+
+    def test_audit_log_ignores_spoofed_xff_when_num_proxies_zero(self) -> None:
+        """record_audit_log must record REMOTE_ADDR rather than spoofed X-Forwarded-For when NUM_PROXIES=0."""
+        from django.test import override_settings
+        from django.test.client import RequestFactory
+        from apps.common.api.v1.services import record_audit_log
+
+        factory = RequestFactory()
+        req = factory.get('/', REMOTE_ADDR='198.51.100.10', HTTP_X_FORWARDED_FOR='1.2.3.4')
+        with override_settings(NUM_PROXIES=0):
+            entry = record_audit_log(
+                admin=self.admin,
+                action='TEST_IP',
+                entity='User',
+                entity_id=str(self.admin.id),
+                request=req,
+            )
+            self.assertEqual(entry.ip_address, '198.51.100.10')
+
+    def test_admin_support_ticket_patch_persists_status_and_priority(self) -> None:
+        """PATCH /api/v1/admin/support/tickets/<pk>/ updates status and priority cleanly."""
+        from rest_framework import status
+        from apps.common.models import SupportTicket, TicketPriority, TicketStatus
+
+        ticket = SupportTicket.objects.create(
+            user=self.owner,
+            subject='Billing issue',
+            category='Billing',
+            priority=TicketPriority.MEDIUM,
+            status=TicketStatus.OPEN,
+        )
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.patch(
+            f'/api/v1/admin/support/tickets/{ticket.id}/',
+            {'status': 'resolved', 'priority': 'high'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, TicketStatus.RESOLVED)
+        self.assertEqual(ticket.priority, TicketPriority.HIGH)
+
+    def test_ai_fallback_does_not_deduct_free_credits(self) -> None:
+        """Free tier daily quota must not be decremented when Gemini is unconfigured."""
+        from rest_framework import status
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.post(
+            '/api/v1/ai/chat-reply/',
+            {'brand_name': 'Kochi Brand', 'creator_cue': 'hello'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['provider'], 'server-fallback')
+        self.assertEqual(res.data['remaining_credits'], 10)
+
+
 
 

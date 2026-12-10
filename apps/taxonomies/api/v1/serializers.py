@@ -88,7 +88,7 @@ class LocationSerializer(serializers.ModelSerializer):
                 else:
                     mutable_data.pop('parent', None)
 
-        if not mutable_data.get('country_code'):
+        if not self.instance and not mutable_data.get('country_code'):
             mutable_data['country_code'] = 'IN'
 
         return super().to_internal_value(mutable_data)

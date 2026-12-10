@@ -1,5 +1,6 @@
+import secrets
 from datetime import timedelta
-from typing import Optional
+from typing import Any, Dict, Optional
 from django.db import transaction
 from django.utils import timezone
 from django.core.exceptions import ValidationError
@@ -950,6 +951,7 @@ def get_authenticated_user_summary(user: User) -> dict:
         'display_name': display_name,
         'company_name': company_name,
         'avatar_url': avatar_url,
+        'mfa_enabled': bool(getattr(user, 'mfa_enabled', False)),
     }
 
 
@@ -1209,4 +1211,108 @@ def toggle_saved_creator_bookmark(*, user: User, creator_slug: str = '', creator
         'creator_slug': creator.handle,
         'is_saved': is_saved,
     }
+
+
+MFA_CHALLENGE_TTL_SECONDS = 300
+MFA_MAX_ATTEMPTS = 5
+
+
+def issue_mfa_email_challenge(*, user: User, portal: str = '') -> str:
+    """
+    Generate a single-use 6-digit numeric Email OTP challenge for MFA-enabled accounts.
+
+    Stores only the salted SHA-256 hash of the OTP in server cache and emails the code
+    to the authenticated user's verified email address.
+
+    :param user: Authenticated User entity with mfa_enabled=True.
+    :param portal: Optional normalized portal identifier ('admin', 'creator', 'business').
+    :return: Opaque mfa_token challenge identifier to redeem at /api/v1/auth/mfa/verify/.
+    """
+    import hashlib
+    import hmac
+    from django.conf import settings
+    from django.core.cache import cache
+    from django.core.mail import send_mail
+
+    # Step 1: Generate cryptographically secure 6-digit OTP and opaque challenge key
+    otp_code = f"{secrets.randbelow(1000000):06d}"
+    challenge_token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(f"{challenge_token}:{otp_code}".encode('utf-8')).hexdigest()
+
+    # Step 2: Persist hashed challenge state in cache with strict 5-minute TTL
+    cache.set(
+        f"mfa_challenge:{challenge_token}",
+        {
+            'user_id': str(user.id),
+            'code_hash': digest,
+            'portal': (portal or '').strip().lower(),
+            'attempts': 0,
+        },
+        timeout=MFA_CHALLENGE_TTL_SECONDS,
+    )
+
+    # Step 3: Dispatch OTP via email backend
+    try:
+        send_mail(
+            subject="Your Influencers.com Verification Code",
+            message=(
+                f"Your one-time verification code is: {otp_code}\n\n"
+                "This code expires in 5 minutes. If you did not attempt to sign in, "
+                "please change your password immediately."
+            ),
+            from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'support@influencers.com'),
+            recipient_list=[user.email],
+            fail_silently=False,
+        )
+    except Exception:
+        # Log failure safely without leaking OTP code
+        import logging
+        logging.getLogger(__name__).exception("Failed sending MFA verification email for user %s", user.id)
+
+    return challenge_token
+
+
+def verify_mfa_email_challenge(*, mfa_token: str, code: str) -> Dict[str, Any]:
+    """
+    Verify a 6-digit MFA Email OTP challenge and burn the single-use cache entry.
+
+    Enforces maximum verification attempts (5 tries) before invalidating the challenge.
+
+    :param mfa_token: Challenge token returned by /api/v1/auth/token/ when mfa_required=True.
+    :param code: 6-digit verification code submitted by the user.
+    :return: Dictionary containing verified 'user' instance and 'portal' string.
+    :raises ValidationError: If challenge is missing/expired, attempts exceeded, or code mismatches.
+    """
+    import hashlib
+    import hmac
+    from django.core.cache import cache
+
+    cache_key = f"mfa_challenge:{(mfa_token or '').strip()}"
+    payload = cache.get(cache_key)
+    if not payload or not isinstance(payload, dict):
+        raise ValidationError("Verification session expired or invalid. Please sign in again.")
+
+    # Step 1: Lock out after excessive failed attempts
+    attempts = int(payload.get('attempts', 0))
+    if attempts >= MFA_MAX_ATTEMPTS:
+        cache.delete(cache_key)
+        raise ValidationError("Maximum verification attempts exceeded. Please sign in again.")
+
+    # Step 2: Constant-time hash comparison
+    clean_code = (code or '').strip()
+    submitted_digest = hashlib.sha256(f"{(mfa_token or '').strip()}:{clean_code}".encode('utf-8')).hexdigest()
+    expected_digest = str(payload.get('code_hash', ''))
+    if not clean_code or not hmac.compare_digest(submitted_digest, expected_digest):
+        payload['attempts'] = attempts + 1
+        cache.set(cache_key, payload, timeout=MFA_CHALLENGE_TTL_SECONDS)
+        raise ValidationError("Invalid verification code.")
+
+    # Step 3: Resolve active non-deleted user and burn single-use challenge
+    user = User.objects.filter(id=payload.get('user_id'), is_active=True, is_deleted=False).first()
+    if not user:
+        cache.delete(cache_key)
+        raise ValidationError("Account is inactive or unavailable.")
+
+    cache.delete(cache_key)
+    return {'user': user, 'portal': payload.get('portal', '')}
 

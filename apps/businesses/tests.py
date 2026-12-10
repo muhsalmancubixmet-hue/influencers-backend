@@ -289,3 +289,114 @@ class ProductionSecuritySettingsTests(TestCase):
                 # Reload settings back to normal environment state
                 importlib.reload(prod_settings)
 
+
+class BusinessHardeningRegressionTests(TestCase):
+    """
+    Regression checks for ShortlistEntrySerializer, BusinessAnalyticsView, saved searches,
+    campaign status moderation gate, and BusinessRequirementDetailView mutations.
+    """
+
+    def setUp(self) -> None:
+        from rest_framework.test import APIClient
+        from apps.accounts.models import UserRole
+        from apps.creators.models import CreatorProfile, CreatorCategory
+        from apps.taxonomies.models import Category, Location, LocationType
+
+        self.client = APIClient()
+        self.biz_user = User.objects.create_user(
+            username='hard_biz',
+            email='hard_biz@example.com',
+            password='StrongBizPassword#2026!',
+            role=UserRole.BUSINESS,
+        )
+        self.business = BusinessProfile.objects.create(
+            user=self.biz_user,
+            company_name='Kadal Spice Restaurants',
+            business_type='Hospitality',
+        )
+        self.creator_user = User.objects.create_user(
+            username='hard_creator',
+            email='hard_creator@example.com',
+            password='StrongBizPassword#2026!',
+            role=UserRole.CREATOR,
+        )
+        self.loc = Location.objects.create(
+            name='Kochi',
+            type=LocationType.CITY,
+            country_code='IN',
+        )
+        self.cat = Category.objects.create(name='Food', slug='food-biz-test')
+        self.creator = CreatorProfile.objects.create(
+            user=self.creator_user,
+            handle='hardcreator',
+            display_name='Hard Creator',
+            primary_location=self.loc,
+        )
+        CreatorCategory.objects.create(creator=self.creator, category=self.cat)
+
+    def test_shortlist_and_business_analytics_succeed_with_inquiries(self) -> None:
+        """ShortlistEntrySerializer and BusinessAnalyticsView must not raise AttributeError."""
+        from apps.businesses.models import BusinessShortlist, ShortlistEntry
+        from apps.campaigns.models import Inquiry
+
+        shortlist = BusinessShortlist.objects.create(business=self.business, name='Top Food')
+        ShortlistEntry.objects.create(shortlist=shortlist, creator=self.creator)
+        Inquiry.objects.create(business=self.business, creator=self.creator, subject='Collab')
+
+        self.client.force_authenticate(user=self.biz_user)
+        sl_res = self.client.get(f'/api/v1/business/shortlists/{shortlist.id}/')
+        self.assertEqual(sl_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(sl_res.data['entries'][0]['creator_category'], 'Food')
+        self.assertEqual(sl_res.data['entries'][0]['creator_location'], 'Kochi')
+
+        an_res = self.client.get('/api/v1/business/analytics/')
+        self.assertEqual(an_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(an_res.data['campaign_performance']), 0)
+        self.assertEqual(an_res.data['category_distribution'][0]['name'], 'Food')
+
+    def test_saved_searches_returns_empty_without_dummy_seeding(self) -> None:
+        """Fresh business gets [] rather than auto-seeded dummy preset rows."""
+        self.client.force_authenticate(user=self.biz_user)
+        res = self.client.get('/api/v1/business/saved-searches/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data, [])
+
+    def test_campaign_patch_enforces_moderation_gate(self) -> None:
+        """Business owner PATCH cannot jump DRAFT campaign straight to PUBLISHED."""
+        from apps.campaigns.models import Campaign, CampaignStatus
+        camp = Campaign.objects.create(
+            business=self.business,
+            title='Q4 Launch',
+            status=CampaignStatus.DRAFT,
+        )
+        self.client.force_authenticate(user=self.biz_user)
+        res = self.client.patch(
+            f'/api/v1/business/campaigns/{camp.id}/',
+            {'status': 'PUBLISHED'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        camp.refresh_from_db()
+        self.assertEqual(camp.status, CampaignStatus.PENDING_REVIEW)
+
+    def test_business_requirement_patch_and_delete(self) -> None:
+        """BusinessRequirementDetailView supports PATCH updates and DELETE soft-deletion."""
+        from apps.campaigns.models import Requirement
+
+        req = Requirement.objects.create(business=self.business, title='Original Req')
+        self.client.force_authenticate(user=self.biz_user)
+        patch_res = self.client.patch(
+            f'/api/v1/business/requirements/{req.id}/',
+            {'title': 'Updated Req', 'status': 'CLOSED'},
+            format='json',
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        req.refresh_from_db()
+        self.assertEqual(req.title, 'Updated Req')
+        self.assertEqual(req.status, 'CLOSED')
+
+        del_res = self.client.delete(f'/api/v1/business/requirements/{req.id}/')
+        self.assertEqual(del_res.status_code, status.HTTP_200_OK)
+        req.refresh_from_db()
+        self.assertTrue(req.is_deleted)
+

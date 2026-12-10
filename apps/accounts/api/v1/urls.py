@@ -22,6 +22,8 @@ from apps.accounts.api.v1.views import (
     SavedCreatorListView,
     SavedCreatorToggleView,
     MfaToggleView,
+    MfaVerifyView,
+    LogoutView,
     AccountDeleteView
 )
 
@@ -42,6 +44,8 @@ urlpatterns = [
     path('auth/password/reset/verify/', PasswordResetVerifyView.as_view(), name='auth_password_reset_verify'),
     path('auth/password/reset/', PasswordResetConfirmView.as_view(), name='auth_password_reset'),
     path('auth/mfa/toggle/', MfaToggleView.as_view(), name='auth_mfa_toggle'),
+    path('auth/mfa/verify/', MfaVerifyView.as_view(), name='auth_mfa_verify'),
+    path('auth/logout/', LogoutView.as_view(), name='auth_logout'),
     path('auth/account/delete/', AccountDeleteView.as_view(), name='auth_account_delete'),
     path('auth/staff/invite/accept/', StaffInviteAcceptView.as_view(), name='auth_staff_invite_accept'),
     path('auth/staff/invite/revoke/', StaffInviteRevokeView.as_view(), name='auth_staff_invite_revoke'),

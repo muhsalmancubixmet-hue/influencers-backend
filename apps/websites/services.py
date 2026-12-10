@@ -30,7 +30,59 @@ def generate_dns_token(domain: str) -> str:
     return f"verify=dom-{entropy}"
 
 
-def verify_custom_domain_dns(domain_record_id: str, simulated: bool = True) -> Dict[str, Any]:
+def _resolve_live_dns_records(domain: str) -> Dict[str, str | None]:
+    """
+    Perform real DNS resolution for A, CNAME, and TXT records using Python socket and DoH.
+
+    :param domain: Normalized custom domain hostname (e.g. 'studio.example.com').
+    :return: Dictionary containing detected 'a', 'cname', and 'txt' values or None.
+    """
+    import json
+    import socket
+    import urllib.parse
+    import urllib.request
+
+    detected_a = None
+    detected_cname = None
+    detected_txt = None
+
+    # 1. Resolve Apex A record via system DNS resolver
+    try:
+        addr_info = socket.getaddrinfo(domain, None, family=socket.AF_INET)
+        if addr_info:
+            detected_a = addr_info[0][4][0]
+    except OSError:
+        detected_a = None
+
+    def _doh_lookup(qname: str, qtype: str) -> list:
+        """Query Google Public DNS-over-HTTPS JSON endpoint safely with strict timeout."""
+        url = f"https://dns.google/resolve?name={urllib.parse.quote(qname)}&type={qtype}"
+        req = urllib.request.Request(url, headers={'Accept': 'application/dns-json'})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                return data.get('Answer') or []
+        except Exception:
+            return []
+
+    # 2. Resolve www CNAME target
+    for ans in _doh_lookup(f"www.{domain}", "CNAME"):
+        val = str(ans.get('data', '')).strip().rstrip('.').lower()
+        if val:
+            detected_cname = val
+            break
+
+    # 3. Resolve _influencers TXT challenge token
+    for ans in _doh_lookup(f"_influencers.{domain}", "TXT"):
+        val = str(ans.get('data', '')).strip().strip('"')
+        if val:
+            detected_txt = val
+            break
+
+    return {'a': detected_a, 'cname': detected_cname, 'txt': detected_txt}
+
+
+def verify_custom_domain_dns(domain_record_id: str, simulated: bool = False) -> Dict[str, Any]:
     """
     Perform a comprehensive DNS and TLS/SSL verification probe on a mapped custom domain.
     
@@ -46,7 +98,7 @@ def verify_custom_domain_dns(domain_record_id: str, simulated: bool = True) -> D
     - Upgrades parent CreatorWebsite.status to DOMAIN_CONNECTED.
     
     :param domain_record_id: Primary key UUID of the DomainRecord to probe.
-    :param simulated: When True, simulates successful DNS detection for development/testing.
+    :param simulated: Explicitly allowed only for local/test development mocks; production defaults False.
     :return: Diagnostic dictionary matching Admin and Creator modal payload contracts.
     :raises ObjectDoesNotExist: If domain_record_id does not exist in the database.
     """
@@ -75,12 +127,17 @@ def verify_custom_domain_dns(domain_record_id: str, simulated: bool = True) -> D
     expected_txt = domain_record.dns_txt_token
 
     # -------------------------------------------------------------
-    # STEP 3: Probe DNS records (simulated or live resolution)
+    # STEP 3: Probe DNS records (simulated dev mode or live DNS lookup)
     # -------------------------------------------------------------
-    # In simulated mode, detected records match expectations
-    detected_a = expected_ip if simulated else None
-    detected_cname = expected_cname if simulated else None
-    detected_txt = expected_txt if simulated else None
+    if simulated:
+        detected_a = expected_ip
+        detected_cname = expected_cname
+        detected_txt = expected_txt
+    else:
+        live = _resolve_live_dns_records(domain_record.domain)
+        detected_a = live['a']
+        detected_cname = live['cname']
+        detected_txt = live['txt']
 
     # Evaluate match condition for each expected record
     a_match = (detected_a == expected_ip)

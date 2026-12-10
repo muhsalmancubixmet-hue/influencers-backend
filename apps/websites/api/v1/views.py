@@ -281,11 +281,17 @@ class AdminDomainVerifyView(APIView):
 
     @require_module_access(ModuleChoice.DOMAINS, 'MANAGE')
     def post(self, request, pk, *args, **kwargs):
-        simulated = request.data.get('simulated', True)
+        """
+        Execute live DNS & TLS verification probe against the mapped domain.
+        Simulated mode is strictly blocked outside DEBUG/development environments.
+        """
+        from django.conf import settings
+        requested_sim = bool(request.data.get('simulated', False))
+        simulated = requested_sim and bool(getattr(settings, 'DEBUG', False))
         try:
             result = verify_custom_domain_dns(
                 domain_record_id=str(pk),
-                simulated=bool(simulated),
+                simulated=simulated,
             )
         except Exception as err:
             return Response({'detail': str(err)}, status=status.HTTP_400_BAD_REQUEST)
@@ -359,12 +365,19 @@ class AdminWebsiteDetailView(APIView):
 
         new_status = request.data.get('status')
         if new_status:
-            site.status = new_status.upper()
-            if site.status == 'PUBLISHED':
+            from apps.websites.models import WebsiteStatus
+            normalized = str(new_status).strip().upper()
+            if normalized not in WebsiteStatus.values:
+                return Response(
+                    {'detail': f"Invalid website status '{new_status}'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            site.status = normalized
+            if site.status == WebsiteStatus.PUBLISHED:
                 site.is_published = True
-            elif site.status == 'SUSPENDED':
+            elif site.status == WebsiteStatus.SUSPENDED:
                 site.is_published = False
-            site.save(update_fields=['status', 'is_published'])
+            site.save(update_fields=['status', 'is_published', 'updated_at'])
 
         serializer = AdminWebsiteSerializer(site)
         return Response(serializer.data, status=status.HTTP_200_OK)

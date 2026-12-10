@@ -377,3 +377,38 @@ def send_payment_invoice_email_task(self, payment_id: str) -> bool:
             raise self.retry(exc=exc)
         return False
 
+
+@shared_task
+def process_subscription_renewals_and_expirations_task() -> int:
+    """
+    Transition lapsed subscriptions whose current_period_end has expired.
+
+    Subscriptions marked cancel_at_period_end=True transition to CANCELED;
+    unrenewed past-period subscriptions transition to PAST_DUE.
+
+    :return: Count of updated subscription records.
+    """
+    from apps.billing.models import Subscription, SubscriptionStatus
+
+    now = timezone.now()
+    # Step 1: Finalize subscriptions explicitly scheduled for cancellation at period end
+    canceled_count = Subscription.objects.filter(
+        status=SubscriptionStatus.ACTIVE,
+        cancel_at_period_end=True,
+        current_period_end__lte=now,
+        is_deleted=False,
+    ).update(status=SubscriptionStatus.CANCELED, updated_at=now)
+
+    # Step 2: Flag unrenewed active/trialing subscriptions as PAST_DUE
+    past_due_count = Subscription.objects.filter(
+        status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+        cancel_at_period_end=False,
+        current_period_end__lte=now,
+        is_deleted=False,
+    ).update(status=SubscriptionStatus.PAST_DUE, updated_at=now)
+
+    total = int(canceled_count) + int(past_due_count)
+    if total:
+        logger.info("Processed %s expired subscription(s) (%s canceled, %s past_due).", total, canceled_count, past_due_count)
+    return total
+

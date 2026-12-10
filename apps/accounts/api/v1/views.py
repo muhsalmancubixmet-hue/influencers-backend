@@ -281,12 +281,20 @@ class StaffDetailView(APIView):
         """
         role_template_id = request.data.get('role_template_id')
         is_active = request.data.get('is_active')
+        parsed_active = None
+        if is_active is not None:
+            if isinstance(is_active, bool):
+                parsed_active = is_active
+            elif isinstance(is_active, str) and is_active.strip().lower() in ('true', 'false'):
+                parsed_active = is_active.strip().lower() == 'true'
+            else:
+                return Response({'detail': "'is_active' must be a boolean."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             profile = update_staff_profile(
                 staff_profile_id=str(pk),
                 role_template_id=str(role_template_id) if role_template_id else None,
-                is_active=is_active if isinstance(is_active, bool) else None
+                is_active=parsed_active,
             )
         except ValidationError as err:
             err_msg = " ".join(err.messages) if hasattr(err, 'messages') else (err.message if hasattr(err, 'message') else str(err))
@@ -498,6 +506,101 @@ class MfaToggleView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+class MfaVerifyView(APIView):
+    """
+    Complete two-factor Email OTP login verification and return JWT access/refresh pair.
+    """
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'auth'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Verify 6-digit OTP challenge and issue SimpleJWT tokens.
+
+        :param request: HTTP POST containing mfa_token and code.
+        :return: 200 OK with access, refresh, and user payload, or 400 on failure.
+        """
+        from apps.accounts.api.v1.serializers import MfaVerifySerializer
+        from apps.accounts.api.v1.services import verify_mfa_email_challenge
+        from apps.accounts.models import UserRole
+
+        serializer = MfaVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            verified = verify_mfa_email_challenge(
+                mfa_token=serializer.validated_data['mfa_token'],
+                code=serializer.validated_data['code'],
+            )
+        except ValidationError as err:
+            detail = " ".join(err.messages) if hasattr(err, 'messages') else str(err)
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = verified['user']
+        refresh = CustomTokenObtainPairSerializer.get_token(user)
+        is_staff_user = (
+            user.role in [UserRole.STAFF, UserRole.SUPER_ADMIN]
+            or user.is_staff
+            or user.is_superuser
+        )
+        profile_id = None
+        if user.role == UserRole.CREATOR and hasattr(user, 'creator_profile'):
+            profile_id = str(user.creator_profile.id)
+        elif user.role == UserRole.BUSINESS and hasattr(user, 'business_profile'):
+            profile_id = str(user.business_profile.id)
+        elif hasattr(user, 'staff_profile'):
+            profile_id = str(user.staff_profile.id)
+
+        record_audit_log(
+            admin=user,
+            action='MFA_VERIFY_LOGIN',
+            entity='User',
+            entity_id=str(user.id),
+            request=request,
+            result='SUCCESS',
+            reason="Completed two-step Email OTP verification."
+        )
+
+        return Response({
+            'refresh': str(refresh),
+            'access': str(refresh.access_token),
+            'user': {
+                'id': str(user.id),
+                'email': user.email,
+                'first_name': user.first_name,
+                'last_name': user.last_name,
+                'role': user.role,
+                'is_staff': is_staff_user,
+                'profile_id': profile_id,
+                'mfa_enabled': bool(user.mfa_enabled),
+            },
+        }, status=status.HTTP_200_OK)
+
+
+class LogoutView(APIView):
+    """
+    Authenticated logout endpoint that blacklists submitted JWT refresh tokens.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        """
+        Blacklist the caller's refresh token so rotated sessions cannot be replayed.
+
+        :param request: Authenticated HTTP POST optionally containing 'refresh'.
+        :return: 200 OK logout confirmation.
+        """
+        raw_refresh = request.data.get('refresh')
+        if raw_refresh:
+            try:
+                from rest_framework_simplejwt.tokens import RefreshToken
+                RefreshToken(raw_refresh).blacklist()
+            except Exception:
+                pass
+        return Response({'detail': 'Logged out successfully.'}, status=status.HTTP_200_OK)
+
+
 class AccountDeleteView(APIView):
     """
     Permanent account deletion endpoint (Danger Zone).
@@ -517,10 +620,19 @@ class AccountDeleteView(APIView):
         serializer.is_valid(raise_exception=True)
 
         user = request.user
-        profile = getattr(user, 'creator_profile', None)
+        # Soft-delete whichever tenant profile belongs to this user
+        for attr in ('creator_profile', 'business_profile', 'staff_profile'):
+            prof = getattr(user, attr, None)
+            if prof and not getattr(prof, 'is_deleted', False):
+                prof.soft_delete()
 
-        if profile:
-            profile.soft_delete()
+        # Revoke all outstanding JWT refresh tokens for this deleted account
+        try:
+            from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
+            for token in OutstandingToken.objects.filter(user=user):
+                BlacklistedToken.objects.get_or_create(token=token)
+        except Exception:
+            pass
 
         user.is_active = False
         user.soft_delete()

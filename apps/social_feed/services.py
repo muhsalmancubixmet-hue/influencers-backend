@@ -255,6 +255,19 @@ def create_social_post(*, user: User, validated_data: Dict) -> SocialPost:
     linked_campaign_id = validated_data.get('linked_campaign_id')
     if linked_campaign_id:
         campaign_obj = Campaign.objects.filter(id=linked_campaign_id, is_deleted=False).first()
+        if not campaign_obj:
+            raise ValidationError("Linked campaign does not exist.")
+        is_owner_biz = bool(business_profile and campaign_obj.business_id == business_profile.id)
+        is_accepted_creator = bool(
+            creator_profile
+            and campaign_obj.bids.filter(
+                creator=creator_profile,
+                status__in=['ACCEPTED', 'SHORTLISTED'],
+                is_deleted=False,
+            ).exists()
+        )
+        if not (is_owner_biz or is_accepted_creator):
+            raise ValidationError("You do not have permission to link this campaign to a post.")
 
     # Step 4: Parse unique lowercase hashtags from caption text
     hashtags = []

@@ -99,17 +99,34 @@ class AdminBusinessListSerializer(serializers.ModelSerializer):
         ]
 
     def get_location(self, obj):
+        """Return headquarters location dictionary when configured on the BusinessProfile."""
         loc = obj.hq_location
-        city = loc.name if loc else "Remote"
-        country_code = loc.country_code if loc else "US"
+        if not loc:
+            return {
+                "city": "",
+                "country": "",
+                "countryCode": "",
+            }
+        country_code = loc.country_code or ""
         return {
-            "city": city,
+            "city": loc.name,
             "country": "United States" if country_code == "US" else (country_code or "Global"),
             "countryCode": country_code
         }
 
     def get_subscription(self, obj):
-        return "Free"
+        """Resolve the business account's active SaaS plan name from Billing."""
+        from apps.billing.models import Subscription, SubscriptionStatus
+        sub = (
+            Subscription.objects.select_related('plan')
+            .filter(
+                user=obj.user,
+                status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+                is_deleted=False,
+            )
+            .first()
+        )
+        return sub.plan.name if sub and sub.plan else "Free"
 
     def get_campaigns(self, obj):
         return obj.campaigns.filter(is_deleted=False).count()
@@ -217,10 +234,10 @@ class ShortlistEntrySerializer(serializers.ModelSerializer):
     creator_name = serializers.CharField(source='creator.display_name', read_only=True)
     creator_handle = serializers.CharField(source='creator.handle', read_only=True)
     creator_avatar = serializers.CharField(source='creator.photo_url', read_only=True)
-    creator_category = serializers.CharField(source='creator.category', read_only=True)
-    creator_location = serializers.CharField(source='creator.location_name', read_only=True)
+    creator_category = serializers.SerializerMethodField()
+    creator_location = serializers.SerializerMethodField()
     creator_bio = serializers.CharField(source='creator.bio', read_only=True)
-    creator_verified = serializers.BooleanField(source='creator.verified', read_only=True)
+    creator_verified = serializers.SerializerMethodField()
 
     class Meta:
         model = ShortlistEntry
@@ -238,6 +255,23 @@ class ShortlistEntrySerializer(serializers.ModelSerializer):
             'tags',
             'created_at'
         ]
+
+    def get_creator_category(self, obj) -> str:
+        """Resolve primary creator category name without relying on non-existent direct field."""
+        if not obj.creator:
+            return "Creator"
+        cat_rel = obj.creator.categories.select_related('category').filter(is_deleted=False).first()
+        return cat_rel.category.name if cat_rel and cat_rel.category else "Creator"
+
+    def get_creator_location(self, obj) -> str:
+        """Resolve primary city/location display string for the shortlisted creator."""
+        loc = getattr(obj.creator, 'primary_location', None)
+        return loc.name if loc else ""
+
+    def get_creator_verified(self, obj) -> bool:
+        """Return whether the shortlisted creator holds VERIFIED badge status."""
+        from apps.creators.models import VerificationStatus
+        return bool(obj.creator and obj.creator.verification_status == VerificationStatus.VERIFIED)
         read_only_fields = ['id', 'created_at']
 
 

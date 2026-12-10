@@ -216,8 +216,31 @@ class CreatorWebsiteUpdateSerializer(serializers.Serializer):
 
 
 class ConnectCustomDomainSerializer(serializers.Serializer):
-    """Payload contract for connecting a custom apex or subdomain."""
+    """Payload contract for connecting a custom apex or subdomain with strict FQDN validation."""
     domain = serializers.CharField(max_length=255)
+
+    def validate_domain(self, value: str) -> str:
+        """
+        Normalize and validate FQDN syntax while rejecting IPs, localhost, and platform domains.
+
+        :param value: Raw domain string submitted by user.
+        :return: Lowercase normalized FQDN string.
+        :raises serializers.ValidationError: When syntax is invalid or domain is reserved/internal.
+        """
+        import re
+        from django.conf import settings
+
+        cleaned = re.sub(r'^https?://', '', (value or '').strip().lower()).split('/')[0].strip().rstrip('.')
+        if not cleaned or len(cleaned) > 253:
+            raise serializers.ValidationError("Enter a valid domain name.")
+        fqdn_re = re.compile(r'^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
+        if not fqdn_re.match(cleaned):
+            raise serializers.ValidationError("Domain must be a valid fully qualified domain name (e.g. studio.example.com).")
+
+        platform_domain = getattr(settings, 'PUBLIC_PORTFOLIO_DOMAIN', 'influencers.com')
+        if cleaned == 'localhost' or cleaned.endswith('.localhost') or cleaned == platform_domain or cleaned.endswith(f".{platform_domain}"):
+            raise serializers.ValidationError("Cannot connect internal or platform-owned domains as a custom domain.")
+        return cleaned
 
 
 class AdminWebsiteSerializer(serializers.ModelSerializer):

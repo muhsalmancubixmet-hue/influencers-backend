@@ -324,36 +324,48 @@ class AdminInfluencerListSerializer(serializers.ModelSerializer):
         ]
 
     def get_categories(self, obj):
-        return [c.category.name for c in obj.categories.select_related('category').all()]
+        return [c.category.name for c in obj.categories.filter(is_deleted=False).select_related('category').all() if c.category]
 
     def get_categories_list(self, obj):
         return self.get_categories(obj)
 
     def get_location(self, obj):
         loc = obj.primary_location
-        city = loc.name if loc else "Mumbai"
-        country_code = loc.country_code if loc else "IN"
-        lat = float(loc.latitude) if (loc and loc.latitude is not None) else 19.0760
-        lng = float(loc.longitude) if (loc and loc.longitude is not None) else 72.8777
+        langs = [lang.language_code for lang in obj.languages.filter(is_deleted=False)]
+        if not loc:
+            return {
+                "city": "",
+                "district": "",
+                "region": "",
+                "country": "",
+                "countryCode": "",
+                "lat": None,
+                "lng": None,
+                "currency": obj.currency or "INR",
+                "languages": langs,
+            }
+        country_code = loc.country_code or ""
+        lat = float(loc.latitude) if loc.latitude is not None else None
+        lng = float(loc.longitude) if loc.longitude is not None else None
         country_name = "India" if country_code == "IN" else country_code
         return {
-            "city": city,
+            "city": loc.name,
             "district": "",
             "region": "",
             "country": country_name,
             "countryCode": country_code,
             "lat": lat,
             "lng": lng,
-            "currency": "INR",
-            "languages": ["English"],
+            "currency": obj.currency or "INR",
+            "languages": langs,
         }
 
     def get_followers(self, obj):
-        total = sum(acc.followers_count for acc in obj.social_accounts.all())
+        total = sum(acc.followers_count for acc in obj.social_accounts.filter(is_deleted=False))
         return total
 
     def get_platforms(self, obj):
-        names = [acc.platform.name for acc in obj.social_accounts.select_related('platform').all()]
+        names = [acc.platform.name for acc in obj.social_accounts.filter(is_deleted=False).select_related('platform').all() if acc.platform]
         return names
 
     def get_verification(self, obj):
