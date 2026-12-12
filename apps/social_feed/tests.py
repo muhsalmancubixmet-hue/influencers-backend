@@ -428,3 +428,18 @@ class SocialFeedWorkflowAndSecurityTests(TestCase):
 
                 trav_resp = anon.get('/media/..%2Fsettings.py')
                 self.assertEqual(trav_resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_video_media_normalizes_image_post_type_to_reel(self):
+        """Verify create_social_post promotes default post_type='IMAGE' to 'REEL' when primary slide is VIDEO."""
+        self.client.force_authenticate(user=self.creator_user)
+        res = self.client.post(
+            '/api/v1/posts/',
+            {
+                'post_type': 'IMAGE',
+                'caption': 'Video uploaded under default tab',
+                'media_items': [{'media_type': 'VIDEO', 'media_url': 'https://cdn.example.com/reel.mp4'}],
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data['post_type'], 'REEL')

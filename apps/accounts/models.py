@@ -339,3 +339,210 @@ class StaffInvitation(BaseModel):
         :return: True if current UTC time exceeds expires_at timestamp, False otherwise.
         """
         return timezone.now() > self.expires_at
+
+
+class PasswordResetToken(BaseModel):
+    """
+    Single-use, short-lived cryptographic password reset token adhering to OWASP/NIST 800-63B.
+
+    Stores strictly the SHA-256 hex digest of the transmitted token so a database compromise
+    never leaks usable reset credentials, and enforces atomic single-use redemption.
+    """
+
+    # User account requesting credential recovery across Creator, Business, or Staff portals
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='password_reset_tokens',
+        help_text="Target user account authorized to reset credentials with this token."
+    )
+
+    # SHA-256 hex digest of the raw URL-safe reset secret emailed to the user
+    token_hash = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+        help_text="SHA-256 hex digest of the raw password reset token (never plaintext)."
+    )
+
+    # Short expiration timestamp (default 15 minutes) limiting replay exposure window
+    expires_at = models.DateTimeField(
+        db_index=True,
+        help_text="UTC timestamp after which this reset token is permanently invalid."
+    )
+
+    # Timestamp captured atomically when the token is consumed so replay fails closed
+    used_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="UTC timestamp recorded once this single-use reset token has been redeemed."
+    )
+
+    # Forensic client IP recorded at reset request time for audit trails
+    requested_ip = models.GenericIPAddressField(
+        null=True,
+        blank=True,
+        help_text="Client IP address that initiated the password reset request."
+    )
+
+    class Meta:
+        verbose_name = 'Password Reset Token'
+        verbose_name_plural = 'Password Reset Tokens'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['user', 'is_deleted', '-created_at']),
+        ]
+
+    def __str__(self) -> str:
+        """
+        Return concise identifier for administrative audit inspection without leaking secrets.
+
+        :return: Target email and active/used state summary.
+        """
+        state = 'USED' if self.used_at else ('EXPIRED' if self.is_expired() else 'ACTIVE')
+        return f"ResetToken({self.user.email}) [{state}]"
+
+    def is_expired(self) -> bool:
+        """
+        Check whether the token's validity window has elapsed.
+
+        :return: True when current UTC time exceeds expires_at, False otherwise.
+        """
+        return timezone.now() > self.expires_at
+
+    def is_usable(self) -> bool:
+        """
+        Determine whether this token can still be redeemed for a password reset.
+
+        :return: True when active, unused, non-deleted, and unexpired.
+        """
+        return (not self.is_deleted) and (self.used_at is None) and (not self.is_expired())
+
+
+class SSOPortalTarget(models.TextChoices):
+    """Allowed destination portals participating in single-use SSO handoff."""
+    CREATOR = 'creator', 'Creator Hub'
+    BUSINESS = 'business', 'Business Suite'
+    MARKETPLACE = 'marketplace', 'Marketplace'
+
+
+class CrossPortalSSOTicket(BaseModel):
+    """
+    Short-lived (60s), single-use SHA-256-hashed exchange ticket enabling seamless SSO login
+    across isolated origins (Marketplace 8082 <-> Creator Hub 8080 <-> Business Suite 8083)
+    without ever exposing JWT tokens in URL query parameters.
+    """
+
+    # Authenticated user initiating the cross-portal navigation
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='sso_tickets',
+        help_text="Authenticated account authorized to redeem this SSO handoff code."
+    )
+
+    # Strict destination portal claim preventing token replay across unintended apps
+    target_portal = models.CharField(
+        max_length=24,
+        choices=SSOPortalTarget.choices,
+        db_index=True,
+        help_text="Destination portal slug ('creator', 'business', or 'marketplace')."
+    )
+
+    # SHA-256 hex digest of the URL-safe single-use exchange code
+    token_hash = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+        help_text="SHA-256 hex digest of the transmitted SSO handoff code."
+    )
+
+    # Sanitized relative path inside the target portal (starts with '/')
+    next_path = models.CharField(
+        max_length=255,
+        default='/',
+        help_text="Safe relative redirect route after target portal login completes."
+    )
+
+    # Strictly short 60-second lifetime limiting capture/replay exposure
+    expires_at = models.DateTimeField(
+        db_index=True,
+        help_text="UTC timestamp after which this SSO ticket expires."
+    )
+
+    # Atomic consumption timestamp proving single-use redemption
+    used_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="UTC timestamp set when target portal exchanges the ticket for JWT tokens."
+    )
+
+    class Meta:
+        verbose_name = 'Cross-Portal SSO Ticket'
+        verbose_name_plural = 'Cross-Portal SSO Tickets'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['user', 'target_portal', '-created_at']),
+        ]
+
+    def __str__(self) -> str:
+        """
+        Return human-readable audit summary for admin listings.
+
+        :return: Email, destination portal, and redemption status.
+        """
+        state = 'USED' if self.used_at else ('EXPIRED' if self.is_expired() else 'ACTIVE')
+        return f"SSO({self.user.email} -> {self.target_portal}) [{state}]"
+
+    def is_expired(self) -> bool:
+        """
+        Verify whether the 60-second SSO ticket validity window has expired.
+
+        :return: True when current UTC time exceeds expires_at.
+        """
+        return timezone.now() > self.expires_at
+
+    def is_usable(self) -> bool:
+        """
+        Verify that the SSO ticket is unused, non-deleted, and unexpired.
+
+        :return: True when eligible for single-use redemption.
+        """
+        return (not self.is_deleted) and (self.used_at is None) and (not self.is_expired())
+
+
+class SavedCreatorBookmark(BaseModel):
+    """
+    Persistent authenticated creator bookmark saved from Marketplace discovery or profiles.
+    Synced automatically with BusinessShortlist ('Saved Creators') when saved by Business users.
+    """
+
+    # Authenticated marketplace user owning this bookmark
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='saved_creator_bookmarks',
+        help_text="Authenticated user who saved this creator."
+    )
+
+    # Target active creator profile bookmarked by the user
+    creator = models.ForeignKey(
+        'creators.CreatorProfile',
+        on_delete=models.CASCADE,
+        related_name='user_bookmarks',
+        help_text="Bookmarked creator profile."
+    )
+
+    class Meta:
+        verbose_name = 'Saved Creator Bookmark'
+        verbose_name_plural = 'Saved Creator Bookmarks'
+        unique_together = ('user', 'creator')
+        ordering = ['-created_at']
+
+    def __str__(self) -> str:
+        """
+        Return summary string of user bookmark link.
+
+        :return: Saver email and creator handle.
+        """
+        return f"{self.user.email} saved @{self.creator.handle}"

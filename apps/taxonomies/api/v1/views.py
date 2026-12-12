@@ -186,18 +186,14 @@ class PublicLocationListView(APIView):
 
         if search:
             locations = locations.filter(name__icontains=search)
-            if not locations.exists() and len(search) >= 3:
-                from apps.taxonomies.api.v1.services import discover_and_cache_external_location
-                discovered = discover_and_cache_external_location(search)
-                if discovered:
-                    locations = Location.objects.select_related('parent').filter(
-                        id=discovered.id,
-                        is_active=True,
-                        is_deleted=False
-                    )
         if loc_type:
             locations = locations.filter(type=loc_type.upper())
         if parent_id:
+            import uuid
+            try:
+                uuid.UUID(parent_id)
+            except (ValueError, TypeError):
+                return Response({'detail': 'Invalid parent_id UUID format.'}, status=status.HTTP_400_BAD_REQUEST)
             locations = locations.filter(parent_id=parent_id)
         if country_code:
             locations = locations.filter(country_code=country_code.upper())

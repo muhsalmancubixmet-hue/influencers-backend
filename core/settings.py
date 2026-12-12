@@ -70,9 +70,15 @@ if not DEBUG:
 
 # Application definition
 
+# Opt-in flag for Daphne's `manage.py runserver` override (`USE_DAPHNE_RUNSERVER=True`).
+# Defaults to False so `manage.py runserver` uses Django's WSGI dev reloader and avoids
+# Windows/Python 3.13 StatReloader thread shutdown crashes (`cannot schedule new futures
+# after interpreter shutdown`), while `core.asgi:application` for Daphne CLI remains intact.
+USE_DAPHNE_RUNSERVER = os.environ.get('USE_DAPHNE_RUNSERVER', 'False').lower() in ('true', '1', 'yes')
+
 INSTALLED_APPS = [
-    # Daphne ASGI server must come before django.contrib.staticfiles
-    'daphne',
+    # Daphne ASGI server must come before django.contrib.staticfiles when enabled
+    *(['daphne'] if USE_DAPHNE_RUNSERVER else []),
 
     'django.contrib.admin',
     'django.contrib.auth',
@@ -84,6 +90,7 @@ INSTALLED_APPS = [
     'channels',
     'rest_framework',
     'rest_framework_simplejwt',
+    'rest_framework_simplejwt.token_blacklist',  # Persist rotated/revoked JWT refresh tokens
     'corsheaders',
     'django_filters',
     'drf_spectacular',
@@ -353,14 +360,19 @@ CORS_ALLOWED_ORIGINS = [
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_ALL_ORIGINS = False
 
-# Dynamic CORS regex whitelist (permits all Vercel production and preview deployments)
+# Dynamic CORS regex whitelist (strictly env-driven in production; local & preview regexes in DEBUG)
 _cors_regex_env = os.environ.get('CORS_ALLOWED_ORIGIN_REGEXES', '')
 if _cors_regex_env:
     CORS_ALLOWED_ORIGIN_REGEXES = [r.strip() for r in _cors_regex_env.split(',') if r.strip()]
-else:
+elif DEBUG:
+    # Only permit Vercel preview domains and *.localhost subdomains automatically during local dev
     CORS_ALLOWED_ORIGIN_REGEXES = [
         r"^https:\/\/.*\.vercel\.app$",
+        r"^http:\/\/[a-z0-9-]+\.localhost(:[0-9]+)?$",
     ]
+else:
+    # Fail closed in production unless explicit CORS_ALLOWED_ORIGIN_REGEXES are provided
+    CORS_ALLOWED_ORIGIN_REGEXES = []
 
 # Whitelisted HTTP headers permitted in cross-origin preflight requests
 from corsheaders.defaults import default_headers
@@ -374,15 +386,20 @@ _csrf_env = os.environ.get('CSRF_TRUSTED_ORIGINS', '')
 if _csrf_env:
     CSRF_TRUSTED_ORIGINS = [origin.strip() for origin in _csrf_env.split(',') if origin.strip()]
 else:
-    # Auto-populate from ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, and Vercel subdomains
-    _auto_csrf = {'https://*.vercel.app'}
+    # Auto-populate strictly from configured ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, and portal URLs
+    _auto_csrf = {'https://*.vercel.app'} if DEBUG else set()
+    for _portal_url in (CREATOR_HUB_URL, ADMIN_PORTAL_URL, MARKETPLACE_URL, BUSINESS_PORTAL_URL):
+        if _portal_url and _portal_url.startswith(('http://', 'https://')):
+            _auto_csrf.add(_portal_url)
     for _h in ALLOWED_HOSTS:
         if _h and _h.startswith('.'):
             _auto_csrf.add(f"https://*{_h}")
-            _auto_csrf.add(f"http://*{_h}")
+            if DEBUG:
+                _auto_csrf.add(f"http://*{_h}")
         elif _h and _h not in ('localhost', '127.0.0.1'):
             _auto_csrf.add(f"https://{_h}")
-            _auto_csrf.add(f"http://{_h}")
+            if DEBUG:
+                _auto_csrf.add(f"http://{_h}")
         elif _h:
             _auto_csrf.add(f"http://{_h}")
     for _o in CORS_ALLOWED_ORIGINS:
@@ -471,11 +488,14 @@ REST_FRAMEWORK = {
         'anon': '30/minute',
         'user': '120/minute',
         'auth': '5/minute',
+        'password_reset': '5/minute',  # Isolated rate limit for forgot-password requests
         'inquiry': '10/minute',
         'ai': '30/minute',
         'public_feed': '60/minute',
+        'public_portfolio': '60/minute',  # Public standardized portfolio lookup rate limit
+        'public_portfolio_track': '30/minute',  # Public portfolio view-tracking throttle
     },
-    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'DEFAULT_PAGINATION_CLASS': 'apps.common.pagination.StandardPageNumberPagination',
     'PAGE_SIZE': 20,
     'DEFAULT_FILTER_BACKENDS': (
         'django_filters.rest_framework.DjangoFilterBackend',
@@ -494,6 +514,8 @@ SIMPLE_JWT = {
 }
 
 # Media Files (Avatars, Covers, Portfolio)
+# Define local scratch/media path unconditionally so local helpers (e.g. temp PDF staging) never fail when USE_S3=True
+MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 USE_S3 = os.environ.get('USE_S3', 'False').lower() in ('true', '1', 'yes')
 
 if USE_S3:
@@ -519,7 +541,6 @@ if USE_S3:
 else:
     # Local filesystem media storage for development and non-S3 environments
     MEDIA_URL = '/media/'
-    MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
     DEFAULT_FILE_STORAGE = 'django.core.files.storage.FileSystemStorage'
     STORAGES = {
         'default': {
@@ -542,8 +563,73 @@ SPECTACULAR_SETTINGS = {
 # Razorpay Payment Gateway Configuration (REQ-PAY-01)
 RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '')
 RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '')
+RAZORPAY_WEBHOOK_SECRET = os.environ.get('RAZORPAY_WEBHOOK_SECRET', '')
 RAZORPAY_MODE = os.environ.get('RAZORPAY_MODE', 'test')
 
 # Google Gemini Generative AI Server Key (keep strictly server-side; never expose in frontend bundles)
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+
+# Public base URL of this backend service for background asset links (e.g. 'https://api.influencers.com')
+BACKEND_PUBLIC_URL = os.environ.get('BACKEND_PUBLIC_URL', '').strip().rstrip('/')
+
+# Base domain used when constructing creator portfolio subdomain URLs (e.g. 'influencers.com')
+PUBLIC_PORTFOLIO_DOMAIN = os.environ.get('PUBLIC_PORTFOLIO_DOMAIN', 'influencers.com').strip().lower() or 'influencers.com'
+
+# Periodic Celery Beat schedules for billing lifecycle and scheduled broadcasts
+from celery.schedules import crontab
+CELERY_BEAT_SCHEDULE = {
+    'dispatch-scheduled-notifications-every-minute': {
+        'task': 'apps.common.tasks.dispatch_due_scheduled_notifications_task',
+        'schedule': crontab(minute='*'),
+    },
+    'sync-expired-subscriptions-hourly': {
+        'task': 'apps.billing.tasks.process_subscription_renewals_and_expirations_task',
+        'schedule': crontab(minute=0),
+    },
+}
+
+# Structured Production Logging Configuration (redacts secrets/tokens by convention)
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'standard': {
+            'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'standard',
+        },
+    },
+    'loggers': {
+        'django': {
+            'handlers': ['console'],
+            'level': os.environ.get('DJANGO_LOG_LEVEL', 'WARNING' if not DEBUG else 'INFO'),
+            'propagate': True,
+        },
+        'django.security': {
+            'handlers': ['console'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'apps': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}
+
+# Non-fatal production configuration diagnostics emitted during startup when DEBUG=False
+if not DEBUG and not _is_testing:
+    import logging as _logging
+    _settings_logger = _logging.getLogger('apps.settings')
+    if EMAIL_BACKEND == 'django.core.mail.backends.console.EmailBackend':
+        _settings_logger.warning("EMAIL_BACKEND resolved to console backend while DEBUG=False; configure SMTP credentials for production email delivery.")
+    if not _use_redis_channels:
+        _settings_logger.warning("CHANNEL_LAYERS is using InMemoryChannelLayer while DEBUG=False; configure CHANNEL_REDIS_URL/REDIS_URL for multi-worker WebSockets.")
+    if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
+        _settings_logger.warning("RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not configured while DEBUG=False.")
 

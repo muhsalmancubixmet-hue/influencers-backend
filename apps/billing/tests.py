@@ -449,4 +449,159 @@ class RazorpayCheckoutServiceAndApiTests(APITestCase):
         self.assertTrue(mock_apply.called or mock_delay.called)
 
 
+class BillingHardeningRegressionTests(TestCase):
+    """
+    Regression tests for billing report aggregation, anti-replay verification, subscription cancellation, and webhook HMAC checks.
+    """
+
+    def setUp(self) -> None:
+        from django.utils import timezone
+        from datetime import timedelta
+        from rest_framework.test import APIClient
+
+        self.client = APIClient()
+        self.admin = User.objects.create_superuser(
+            username='bill_admin',
+            email='bill_admin@influencers.com',
+            password='StrongBillingPass#2026!',
+        )
+        self.buyer = User.objects.create_user(
+            username='bill_buyer',
+            email='buyer@example.com',
+            password='StrongBillingPass#2026!',
+            role=UserRole.CREATOR,
+        )
+        self.basic_plan = Plan.objects.create(
+            name='Creator Starter',
+            audience=PlanAudience.INFLUENCER,
+            price_cents=49900,
+            currency='INR',
+            interval=BillingInterval.MONTHLY,
+            features_list=[],
+            is_active=True,
+        )
+        self.pro_plan = Plan.objects.create(
+            name='Creator Pro',
+            audience=PlanAudience.INFLUENCER,
+            price_cents=99900,
+            currency='INR',
+            interval=BillingInterval.MONTHLY,
+            features_list=['ai_unlimited'],
+            is_active=True,
+        )
+        self.sub = Subscription.objects.create(
+            user=self.buyer,
+            plan=self.basic_plan,
+            status=SubscriptionStatus.ACTIVE,
+            start_date=timezone.now(),
+            current_period_end=timezone.now() + timedelta(days=30),
+        )
+        Payment.objects.create(
+            user=self.buyer,
+            payment_type=PaymentType.SUBSCRIPTION,
+            amount_cents=49900,
+            currency='INR',
+            status=PaymentStatus.PAID,
+            method=PaymentMethod.RAZORPAY,
+            gateway_reference='pay_paid_report_1',
+        )
+
+    def test_admin_billing_reports_succeeds_without_attribute_error(self) -> None:
+        """AdminBillingReportsView must use active_subscriptions and PaymentStatus.PAID."""
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get('/api/v1/admin/billing/reports/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(res.data['totalRevenue'], 49900)
+        self.assertEqual(res.data['activeSubscribers'], 1)
+
+    @patch('apps.billing.api.v1.services.get_razorpay_client')
+    def test_verify_payment_rejects_plan_substitution_and_replay(self, mock_get_client) -> None:
+        """verify_razorpay_payment must reject higher-plan substitution or replayed payment IDs."""
+        mock_client = MagicMock()
+        mock_client.utility.verify_payment_signature.return_value = True
+        mock_get_client.return_value = mock_client
+
+        Payment.objects.create(
+            user=self.buyer,
+            payment_type=PaymentType.SUBSCRIPTION,
+            amount_cents=49900,
+            currency='INR',
+            status=PaymentStatus.PENDING,
+            method=PaymentMethod.RAZORPAY,
+            gateway_reference='order_starter_only',
+        )
+
+        # Attempt substituting expensive pro_plan onto starter order
+        with self.assertRaises(ValidationError):
+            verify_razorpay_payment(
+                user=self.buyer,
+                razorpay_order_id='order_starter_only',
+                razorpay_payment_id='pay_new_unique_123',
+                razorpay_signature='sig',
+                plan_id=str(self.pro_plan.id),
+            )
+
+        # Attempt replaying already-settled payment ID
+        with self.assertRaises(ValidationError):
+            verify_razorpay_payment(
+                user=self.buyer,
+                razorpay_order_id='order_starter_only',
+                razorpay_payment_id='pay_paid_report_1',
+                razorpay_signature='sig',
+                plan_id=str(self.basic_plan.id),
+            )
+
+    def test_user_can_toggle_subscription_cancel_at_period_end(self) -> None:
+        """DELETE /api/v1/billing/subscription/ schedules cancellation at period end."""
+        self.client.force_authenticate(user=self.buyer)
+        res = self.client.delete('/api/v1/billing/subscription/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertTrue(res.data['cancel_at_period_end'])
+        self.sub.refresh_from_db()
+        self.assertTrue(self.sub.cancel_at_period_end)
+
+    def test_razorpay_webhook_verifies_hmac_signature(self) -> None:
+        """RazorpayWebhookView must reject tampered signatures and settle valid captured events."""
+        import hashlib
+        import hmac
+        import json
+        from django.test import override_settings
+
+        pending = Payment.objects.create(
+            user=self.buyer,
+            payment_type=PaymentType.SUBSCRIPTION,
+            amount_cents=99900,
+            currency='INR',
+            status=PaymentStatus.PENDING,
+            method=PaymentMethod.RAZORPAY,
+            gateway_reference='order_wh_001',
+        )
+        body = json.dumps({
+            'event': 'payment.captured',
+            'payload': {'payment': {'entity': {'id': 'pay_wh_001', 'order_id': 'order_wh_001'}}},
+        })
+        secret = 'test_webhook_secret_2026'
+        good_sig = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+
+        with override_settings(RAZORPAY_WEBHOOK_SECRET=secret):
+            bad_res = self.client.post(
+                '/api/v1/billing/webhook/razorpay/',
+                data=body,
+                content_type='application/json',
+                HTTP_X_RAZORPAY_SIGNATURE='invalid',
+            )
+            self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+            good_res = self.client.post(
+                '/api/v1/billing/webhook/razorpay/',
+                data=body,
+                content_type='application/json',
+                HTTP_X_RAZORPAY_SIGNATURE=good_sig,
+            )
+            self.assertEqual(good_res.status_code, status.HTTP_200_OK)
+            pending.refresh_from_db()
+            self.assertEqual(pending.status, PaymentStatus.PAID)
+            self.assertEqual(pending.gateway_reference, 'pay_wh_001')
+
+
 

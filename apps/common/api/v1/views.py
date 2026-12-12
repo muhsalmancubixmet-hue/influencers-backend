@@ -3,6 +3,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.throttling import ScopedRateThrottle
 from django.core.exceptions import ValidationError
 
 from apps.accounts.decorators import require_module_access
@@ -28,8 +29,18 @@ from apps.common.api.v1.serializers import (
     AuditLogSerializer,
     NotificationSerializer,
     ServiceTypeSerializer,
-    MediaAssetSerializer
+    MediaAssetSerializer,
+    AdminSupportTicketUpdateSerializer,
 )
+
+
+def _extract_validation_detail(err: ValidationError) -> str:
+    """Extract a clean human-readable message string from Django ValidationError variants."""
+    if hasattr(err, 'messages') and err.messages:
+        return " ".join(str(m) for m in err.messages)
+    if hasattr(err, 'message') and err.message:
+        return str(err.message)
+    return str(err)
 from apps.common.api.v1.services import (
     review_platform_request,
     update_platform_setting,
@@ -130,7 +141,7 @@ class AdminPlatformRequestReviewView(APIView):
                 reviewer=request.user
             )
         except ValidationError as err:
-            return Response({'detail': err.message}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': _extract_validation_detail(err)}, status=status.HTTP_400_BAD_REQUEST)
 
         out_serializer = PlatformRequestSerializer(req)
         return Response(out_serializer.data, status=status.HTTP_200_OK)
@@ -177,7 +188,7 @@ class AdminPlatformSettingDetailView(APIView):
                 updater=request.user
             )
         except ValidationError as err:
-            return Response({'detail': err.message}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': _extract_validation_detail(err)}, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = PlatformSettingSerializer(setting)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -231,13 +242,42 @@ class AdminSupportTicketDetailView(APIView):
     @require_module_access(ModuleChoice.SUPPORT, 'MANAGE')
     def patch(self, request, pk, *args, **kwargs):
         try:
-            ticket = SupportTicket.objects.get(id=pk, is_deleted=False)
+            ticket = SupportTicket.objects.select_related('user', 'assignee').get(id=pk, is_deleted=False)
         except (SupportTicket.DoesNotExist, ValueError):
             return Response({'detail': 'SupportTicket not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        serializer = SupportTicketSerializer(ticket, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
+        update_serializer = AdminSupportTicketUpdateSerializer(data=request.data, partial=True)
+        update_serializer.is_valid(raise_exception=True)
+        v = update_serializer.validated_data
+
+        updated_fields = ['updated_at']
+        if 'status' in v:
+            ticket.status = v['status']
+            updated_fields.append('status')
+        if 'priority' in v:
+            ticket.priority = v['priority']
+            updated_fields.append('priority')
+        if 'assignee_id' in v:
+            from apps.accounts.models import User, UserRole
+            assignee_id = v['assignee_id']
+            if assignee_id is None:
+                ticket.assignee = None
+            else:
+                assignee_user = User.objects.filter(
+                    id=assignee_id,
+                    role__in=[UserRole.STAFF, UserRole.SUPER_ADMIN],
+                    is_active=True,
+                    is_deleted=False,
+                ).first()
+                if not assignee_user:
+                    return Response({'detail': 'Assigned staff member not found.'}, status=status.HTTP_400_BAD_REQUEST)
+                ticket.assignee = assignee_user
+            updated_fields.append('assignee')
+
+        if len(updated_fields) > 1:
+            ticket.save(update_fields=updated_fields)
+
+        serializer = SupportTicketSerializer(ticket)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
@@ -277,7 +317,7 @@ class AdminSupportTicketMessagesView(APIView):
                 attachment_url=attachment_url
             )
         except ValidationError as err:
-            return Response({'detail': err.message}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': _extract_validation_detail(err)}, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = StaffTicketMessageSerializer(msg)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -453,19 +493,30 @@ class NotificationMarkReadView(APIView):
 
     def patch(self, request, pk, *args, **kwargs):
         """
-        Set is_read flag to true on the targeted notification.
+        Set is_read flag to true for notifications owned by the caller (or track per-user broadcast read state).
 
         :param request: Authenticated HTTP request.
         :param pk: UUID of targeted Notification.
-        :return: Confirmation status dictionary.
+        :return: Confirmation status dictionary, or 404 Not Found if owned by another user.
         """
+        from django.db.models import Q
+        from django.core.cache import cache
+
         try:
-            notif = Notification.objects.get(id=pk, is_deleted=False)
+            notif = Notification.objects.get(
+                Q(recipient=request.user) | Q(recipient__isnull=True),
+                id=pk,
+                is_deleted=False,
+            )
         except (Notification.DoesNotExist, ValueError):
             return Response({'detail': 'Notification not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        notif.is_read = True
-        notif.save(update_fields=['is_read', 'updated_at'])
+        if notif.recipient_id == request.user.id:
+            notif.is_read = True
+            notif.save(update_fields=['is_read', 'updated_at'])
+        else:
+            # Store per-user read flag in cache so shared broadcasts are not mutated for all tenants
+            cache.set(f"notif_broadcast_read:{request.user.id}:{notif.id}", True, timeout=86400 * 30)
         return Response({'status': 'read'}, status=status.HTTP_200_OK)
 
     def post(self, request, pk, *args, **kwargs):
@@ -495,17 +546,18 @@ class AdminVerificationQueueView(APIView):
         items = []
 
         # 1. Creators awaiting verification
-        creators = CreatorProfile.objects.select_related('user').filter(
+        creators = CreatorProfile.objects.select_related('user', 'primary_location').filter(
             verification_status__in=[VerificationStatus.UNVERIFIED, 'PENDING'],
             is_deleted=False
         ).order_by('-created_at')[:25]
 
         for c in creators:
+            loc_label = c.primary_location.name if c.primary_location else 'Global'
             items.append({
                 'id': str(c.id),
                 'user': c.display_name or c.handle,
                 'email': c.user.email if c.user else "",
-                'detail': f"Handle: @{c.handle} · Category: {c.primary_city or 'Global'}",
+                'detail': f"Handle: @{c.handle} · Location: {loc_label}",
                 'kind': 'creator',
                 'status': 'pending' if c.verification_status in [VerificationStatus.UNVERIFIED, 'PENDING'] else str(c.verification_status).lower(),
                 'submitted': c.created_at.strftime("%b %d, %Y") if c.created_at else "Recent",
@@ -856,6 +908,7 @@ class AiChatReplyView(APIView):
     Enforces JWT auth, scoped throttling, and server-side subscription quotas.
     """
     permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'ai'
 
     def post(self, request, *args, **kwargs):
@@ -893,6 +946,7 @@ class AiBrandPitchView(APIView):
     Enforces JWT auth, scoped throttling, and server-side subscription quotas.
     """
     permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'ai'
 
     def post(self, request, *args, **kwargs):

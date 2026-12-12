@@ -1,13 +1,21 @@
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.throttling import ScopedRateThrottle
 from django.core.exceptions import ValidationError
 
 from apps.accounts.decorators import require_module_access
 from apps.accounts.models import ModuleChoice
-from apps.billing.models import Plan, Payment, Subscription
+from apps.billing.models import (
+    Plan,
+    Payment,
+    PaymentStatus,
+    PaymentType,
+    Subscription,
+    SubscriptionStatus,
+)
 from apps.billing.api.v1.serializers import (
     PlanSerializer,
     PaymentSerializer,
@@ -130,7 +138,8 @@ class AdminPaymentRefundView(APIView):
                 admin_user=request.user
             )
         except ValidationError as err:
-            return Response({'detail': err.message}, status=status.HTTP_400_BAD_REQUEST)
+            detail = " ".join(str(m) for m in err.messages) if hasattr(err, 'messages') and err.messages else str(err)
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
 
         out_serializer = PaymentSerializer(payment)
         return Response(out_serializer.data, status=status.HTTP_200_OK)
@@ -170,25 +179,26 @@ class AdminBillingReportsView(APIView):
             else:
                 end_m = target_date.replace(month=target_date.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
 
-            # Sum succeeded payments in this window
+            # Sum paid subscription payments in this window
             sub_rev = Payment.objects.filter(
-                status='SUCCEEDED',
-                payment_type='SUBSCRIPTION',
+                status=PaymentStatus.PAID,
+                payment_type=PaymentType.SUBSCRIPTION,
                 created_at__gte=start_m,
                 created_at__lt=end_m,
                 is_deleted=False
             ).aggregate(total=Sum('amount_cents'))['total'] or 0
 
+            # Sum paid service & campaign escrow payments in this window
             svc_rev = Payment.objects.filter(
-                status='SUCCEEDED',
-                payment_type__in=['SERVICE_ESCROW', 'CAMPAIGN_ESCROW'],
+                status=PaymentStatus.PAID,
+                payment_type__in=[PaymentType.SERVICE_FEE, PaymentType.CAMPAIGN_ESCROW],
                 created_at__gte=start_m,
                 created_at__lt=end_m,
                 is_deleted=False
             ).aggregate(total=Sum('amount_cents'))['total'] or 0
 
             ref_rev = Payment.objects.filter(
-                status='REFUNDED',
+                status=PaymentStatus.REFUNDED,
                 created_at__gte=start_m,
                 created_at__lt=end_m,
                 is_deleted=False
@@ -207,25 +217,25 @@ class AdminBillingReportsView(APIView):
         revenue_by_plan = []
         plans = Plan.objects.filter(is_deleted=False)
         for p in plans:
-            sub_count = p.subscriptions.filter(status='ACTIVE', is_deleted=False).count()
+            sub_count = p.active_subscriptions.filter(status=SubscriptionStatus.ACTIVE, is_deleted=False).count()
             monthly_val = sub_count * p.price_cents
-            if monthly_val > 0 or sub_count > 0:
+            if sub_count > 0:
                 revenue_by_plan.append({
                     'name': f"{p.audience.title()} {p.name}",
-                    'value': monthly_val or p.price_cents
+                    'value': monthly_val
                 })
 
         # -------------------------------------------------------------
         # 3. Revenue by Tenant Account Type (Influencer vs Business)
         # -------------------------------------------------------------
         inf_rev = Payment.objects.filter(
-            status='SUCCEEDED',
+            status=PaymentStatus.PAID,
             user__role='CREATOR',
             is_deleted=False
         ).aggregate(total=Sum('amount_cents'))['total'] or 0
 
         biz_rev = Payment.objects.filter(
-            status='SUCCEEDED',
+            status=PaymentStatus.PAID,
             user__role='BUSINESS',
             is_deleted=False
         ).aggregate(total=Sum('amount_cents'))['total'] or 0
@@ -239,7 +249,7 @@ class AdminBillingReportsView(APIView):
         # 4. Global Summary Totals
         # -------------------------------------------------------------
         total_rev = Payment.objects.filter(
-            status='SUCCEEDED',
+            status=PaymentStatus.PAID,
             is_deleted=False
         ).aggregate(total=Sum('amount_cents'))['total'] or 0
 
@@ -248,7 +258,7 @@ class AdminBillingReportsView(APIView):
         ).aggregate(total=Sum('refunded_amount_cents'))['total'] or 0
 
         active_subs = Subscription.objects.filter(
-            status='ACTIVE',
+            status=SubscriptionStatus.ACTIVE,
             is_deleted=False
         ).count()
 
@@ -282,16 +292,95 @@ class PlanListView(APIView):
 
 class UserSubscriptionDetailView(APIView):
     """
-    Retrieve active subscription and entitlements for the authenticated user.
+    Retrieve or manage renewal state for the authenticated user's active subscription.
     """
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
+        """
+        Return the caller's current active subscription record.
+
+        :param request: Authenticated HTTP GET request.
+        :return: Serialized Subscription or {'status': 'NO_SUBSCRIPTION', 'plan': None}.
+        """
         sub = Subscription.objects.filter(user=request.user, is_deleted=False).select_related('plan').first()
         if not sub:
             return Response({'status': 'NO_SUBSCRIPTION', 'plan': None}, status=status.HTTP_200_OK)
         serializer = SubscriptionSerializer(sub)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def patch(self, request, *args, **kwargs):
+        """
+        Toggle cancel_at_period_end on the authenticated user's active subscription.
+
+        :param request: Authenticated HTTP PATCH containing {'cancel_at_period_end': bool}.
+        :return: Updated serialized Subscription or 404 if none exists.
+        """
+        sub = Subscription.objects.filter(user=request.user, is_deleted=False).select_related('plan').first()
+        if not sub:
+            return Response({'detail': 'No subscription found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        cancel_flag = request.data.get('cancel_at_period_end')
+        if cancel_flag is not None:
+            if not isinstance(cancel_flag, bool):
+                return Response({'detail': "'cancel_at_period_end' must be a boolean."}, status=status.HTTP_400_BAD_REQUEST)
+            sub.cancel_at_period_end = cancel_flag
+            sub.save(update_fields=['cancel_at_period_end', 'updated_at'])
+
+        return Response(SubscriptionSerializer(sub).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, *args, **kwargs):
+        """
+        Schedule subscription cancellation at the end of the current billing period.
+
+        :param request: Authenticated HTTP DELETE request.
+        :return: Updated serialized Subscription with cancel_at_period_end=True.
+        """
+        sub = Subscription.objects.filter(user=request.user, is_deleted=False).select_related('plan').first()
+        if not sub:
+            return Response({'detail': 'No subscription found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        sub.cancel_at_period_end = True
+        sub.save(update_fields=['cancel_at_period_end', 'updated_at'])
+        return Response(SubscriptionSerializer(sub).data, status=status.HTTP_200_OK)
+
+
+class RazorpayWebhookView(APIView):
+    """
+    Signed Razorpay server-to-server webhook endpoint for payment.captured and refund.processed events.
+    AllowAny is justified because Razorpay authenticates via X-Razorpay-Signature HMAC-SHA256.
+    """
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'anon'
+
+    def post(self, request, *args, **kwargs):
+        """
+        Verify X-Razorpay-Signature HMAC digest and reconcile Payment ledger idempotently.
+
+        :param request: Raw Razorpay webhook HTTP POST request.
+        :return: 200 OK acknowledgement or 400/503 on invalid signature/configuration.
+        """
+        from django.conf import settings
+        from apps.billing.api.v1.services import process_razorpay_webhook_event
+
+        secret = getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '') or ''
+        signature = request.headers.get('X-Razorpay-Signature', '') or ''
+        if not secret:
+            return Response({'detail': 'Webhook secret not configured.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        raw_body = request.body.decode('utf-8', errors='replace')
+        try:
+            result = process_razorpay_webhook_event(
+                raw_body=raw_body,
+                signature=signature,
+                webhook_secret=secret,
+                payload=request.data if isinstance(request.data, dict) else {},
+            )
+            return Response(result, status=status.HTTP_200_OK)
+        except ValidationError as exc:
+            detail = " ".join(str(m) for m in exc.messages) if hasattr(exc, 'messages') else str(exc)
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class BillingCheckoutOrderView(APIView):

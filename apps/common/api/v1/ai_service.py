@@ -27,11 +27,12 @@ SYSTEM_INSTRUCTION = (
 )
 
 
-def check_and_consume_ai_quota(user) -> Dict[str, Any]:
+def check_and_consume_ai_quota(user, *, consume: bool = True) -> Dict[str, Any]:
     """
-    Verify user's subscription entitlement and consume one AI credit if on the Free tier.
+    Verify user's subscription entitlement and optionally consume one AI credit if on the Free tier.
 
     :param user: Authenticated Django User instance.
+    :param consume: When True, increments the daily Free-tier usage counter.
     :return: Dictionary describing entitlement status {'is_pro': bool, 'remaining': int | None}.
     :raises PermissionDenied: If Free tier user has exhausted their daily AI quota.
     """
@@ -61,8 +62,10 @@ def check_and_consume_ai_quota(user) -> Dict[str, Any]:
             "Upgrade to Pro Creator for unlimited Google Gemini AI."
         )
 
-    cache.set(today_key, used + 1, timeout=86400)
-    return {'is_pro': False, 'remaining': max(0, FREE_DAILY_AI_LIMIT - (used + 1))}
+    if consume:
+        cache.set(today_key, used + 1, timeout=86400)
+        return {'is_pro': False, 'remaining': max(0, FREE_DAILY_AI_LIMIT - (used + 1))}
+    return {'is_pro': False, 'remaining': max(0, FREE_DAILY_AI_LIMIT - used)}
 
 
 def _call_gemini_flash(prompt: str, max_tokens: int = 350, temperature: float = 0.7) -> Optional[str]:
@@ -172,8 +175,8 @@ def generate_chat_reply_service(
     :return: Dictionary with 'text', 'provider', 'is_pro', and 'remaining_credits'.
     :raises PermissionDenied: If Free tier daily quota is exhausted.
     """
-    # Step 1: Verify server-side entitlement / free quota
-    quota = check_and_consume_ai_quota(user)
+    # Step 1: Verify quota without deducting before Gemini succeeds
+    quota = check_and_consume_ai_quota(user, consume=False)
 
     # Step 2: Build compact prompt context
     history_lines = []
@@ -195,9 +198,10 @@ def generate_chat_reply_service(
         + f"TASK: Write the exact reply the creator should send to {brand_name}."
     )
 
-    # Step 3: Call Gemini Flash if configured on server, else deterministic natural fallback
+    # Step 3: Call Gemini Flash if configured on server; only deduct credit upon real Gemini output
     gemini_text = _call_gemini_flash(prompt, max_tokens=350, temperature=0.7)
     if gemini_text:
+        quota = check_and_consume_ai_quota(user, consume=True)
         return {
             'text': gemini_text,
             'provider': 'gemini',
@@ -236,7 +240,8 @@ def generate_brand_pitch_service(
     :return: Dictionary with 'text', 'provider', 'is_pro', and 'remaining_credits'.
     :raises PermissionDenied: If Free tier daily quota is exhausted.
     """
-    quota = check_and_consume_ai_quota(user)
+    # Step 1: Verify quota without deducting before Gemini succeeds
+    quota = check_and_consume_ai_quota(user, consume=False)
 
     prompt = (
         f"{SYSTEM_INSTRUCTION}\n\n"
@@ -247,6 +252,7 @@ def generate_brand_pitch_service(
 
     gemini_text = _call_gemini_flash(prompt, max_tokens=450, temperature=0.75)
     if gemini_text:
+        quota = check_and_consume_ai_quota(user, consume=True)
         return {
             'text': gemini_text,
             'provider': 'gemini',

@@ -509,5 +509,494 @@ class EmailVerificationPortalResolutionTests(TestCase):
         self.assertNotIn("http://localhost:8080/verify-email", sent_email.body)
 
 
+class PasswordResetSecurityWorkflowTests(TestCase):
+    """
+    Security & workflow regression tests for self-service password reset:
+    anti-enumeration, SHA-256 token hashing, 60s cooldown, origin whitelisting,
+    password validator enforcement, single-use atomic replay defense, and AuditLog.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        from apps.creators.models import CreatorProfile, ProfileStatus
+
+        cache.clear()
+        self.client = APIClient()
+        self.old_password = 'OldStrongPassword#2026!'
+        self.user = User.objects.create_user(
+            username='creator@example.com',
+            email='creator@example.com',
+            password=self.old_password,
+            role='CREATOR',
+            is_active=True,
+        )
+        CreatorProfile.objects.create(
+            user=self.user,
+            handle='maya.creates',
+            display_name='Maya Creates',
+            status=ProfileStatus.ACTIVE,
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_forgot_password_anti_enumeration_and_hashed_token_lifecycle(self):
+        """
+        Forgot endpoint must return identical 200 OK for unknown emails, store only SHA-256 hashes,
+        block untrusted Origin poisoning, verify tokens, reset password once, and prevent replay.
+        """
+        import re
+        from django.core import mail
+        from apps.accounts.models import PasswordResetToken
+        from apps.common.models import AuditLog
+
+        mail.outbox.clear()
+
+        # Unknown email returns generic 200 without creating tokens or sending email
+        unknown_res = self.client.post(
+            '/api/v1/auth/password/forgot/',
+            {'email': 'nobody@example.com'},
+            format='json',
+        )
+        self.assertEqual(unknown_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(PasswordResetToken.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
+
+        # Untrusted HTTP_ORIGIN must NOT appear in email link
+        evil_origin = 'https://evil-phishing.example.com'
+        with override_settings(
+            CREATOR_HUB_URL='http://localhost:8080',
+            CELERY_TASK_ALWAYS_EAGER=True,
+        ):
+            good_res = self.client.post(
+                '/api/v1/auth/password/forgot/',
+                {'email': 'creator@example.com'},
+                HTTP_ORIGIN=evil_origin,
+                format='json',
+            )
+            self.assertEqual(good_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(good_res.data['detail'], unknown_res.data['detail'])
+
+            # Cooldown: immediate repeat within 60s returns 200 without duplicating token
+            repeat_res = self.client.post(
+                '/api/v1/auth/password/forgot/',
+                {'email': 'creator@example.com'},
+                format='json',
+            )
+            self.assertEqual(repeat_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(PasswordResetToken.objects.filter(user=self.user, is_deleted=False).count(), 1)
+
+        self.assertEqual(len(mail.outbox), 1)
+        body = mail.outbox[0].body
+        self.assertNotIn(evil_origin, body)
+        self.assertIn('http://localhost:8080/reset-password?token=', body)
+
+        match = re.search(r'token=([A-Za-z0-9_\-]+)', body)
+        self.assertIsNotNone(match)
+        raw_token = match.group(1)
+
+        # Raw token must NEVER be stored plaintext in DB
+        token_row = PasswordResetToken.objects.get(user=self.user, is_deleted=False)
+        self.assertNotEqual(token_row.token_hash, raw_token)
+        self.assertEqual(len(token_row.token_hash), 64)
+
+        # Verify endpoint accepts active token and rejects tampered token
+        ok_verify = self.client.post(
+            '/api/v1/auth/password/reset/verify/',
+            {'token': raw_token},
+            format='json',
+        )
+        self.assertEqual(ok_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(ok_verify.data['valid'])
+
+        bad_verify = self.client.post(
+            '/api/v1/auth/password/reset/verify/',
+            {'token': raw_token + 'tampered'},
+            format='json',
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Reset throttle window between recovery request phase and reset redemption phase
+        from django.core.cache import cache
+        cache.clear()
+
+        # Reset rejects common weak password
+        weak_res = self.client.post(
+            '/api/v1/auth/password/reset/',
+            {'token': raw_token, 'new_password': 'password123'},
+            format='json',
+        )
+        self.assertEqual(weak_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid reset updates password, burns single-use token, logs audit, and emails alert
+        mail.outbox.clear()
+        new_password = 'NewBrandSecure#Password99!'
+        with self.captureOnCommitCallbacks(execute=True):
+            with override_settings(CELERY_TASK_ALWAYS_EAGER=True):
+                reset_res = self.client.post(
+                    '/api/v1/auth/password/reset/',
+                    {'token': raw_token, 'new_password': new_password},
+                    format='json',
+                )
+        self.assertEqual(reset_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('updated', mail.outbox[0].body.lower())
+
+        # Token replay must fail closed
+        replay_res = self.client.post(
+            '/api/v1/auth/password/reset/',
+            {'token': raw_token, 'new_password': 'AnotherPassword#2026!'},
+            format='json',
+        )
+        self.assertEqual(replay_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Reset throttle window before verifying new credentials via login endpoint
+        cache.clear()
+
+        # Old password rejected, new password succeeds at JWT login
+        old_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator@example.com', 'password': self.old_password},
+            format='json',
+        )
+        self.assertEqual(old_login.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        new_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator@example.com', 'password': new_password},
+            format='json',
+        )
+        self.assertEqual(new_login.status_code, status.HTTP_200_OK)
+        self.assertIn('access', new_login.data)
+
+        self.assertTrue(
+            AuditLog.objects.filter(action='RESET_PASSWORD_SUCCESS', entity_id=str(self.user.id)).exists()
+        )
+
+
+class CrossPortalSSOAndSavedCreatorTests(TestCase):
+    """
+    Security & integration regression suite for:
+    - GET /api/v1/auth/me/ authenticated identity hydration
+    - POST /api/v1/auth/sso/ticket/ & POST /api/v1/auth/sso/exchange/ single-use SHA-256 SSO
+    - Tenant boundary enforcement (CREATOR cannot issue BUSINESS ticket and vice versa)
+    - SavedCreatorBookmark persistence + BusinessShortlist synchronization
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        from apps.creators.models import CreatorProfile, ProfileStatus
+        from apps.businesses.models import BusinessProfile, BusinessStatus
+
+        cache.clear()
+        self.client = APIClient()
+
+        self.creator_user = User.objects.create_user(
+            username='creator_sso@example.com',
+            email='creator_sso@example.com',
+            password='Password#2026!',
+            role='CREATOR',
+            is_active=True,
+        )
+        self.creator = CreatorProfile.objects.create(
+            user=self.creator_user,
+            handle='sso.creator',
+            display_name='SSO Creator',
+            status=ProfileStatus.ACTIVE,
+        )
+
+        self.biz_user = User.objects.create_user(
+            username='brand_sso@example.com',
+            email='brand_sso@example.com',
+            password='Password#2026!',
+            role='BUSINESS',
+            is_active=True,
+        )
+        self.business = BusinessProfile.objects.create(
+            user=self.biz_user,
+            company_name='Kochi Spice Brand',
+            business_type='Food & Beverage',
+            contact_name='Riya',
+            contact_email='brand_sso@example.com',
+            status=BusinessStatus.ACTIVE,
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_portal_role_boundary_on_login_and_sso_exchange_lifecycle(self):
+        """
+        Verify business portal login blocks creator credentials, auth/me returns identity,
+        and single-use SSO tickets exchange cleanly once while blocking replay/cross-portal abuse.
+        """
+        import urllib.parse
+        from apps.accounts.models import CrossPortalSSOTicket
+
+        # Creator rejected when trying to sign in under business portal tab
+        wrong_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator_sso@example.com', 'password': 'Password#2026!', 'portal': 'business'},
+            format='json',
+        )
+        self.assertEqual(wrong_login.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Creator authenticates cleanly and inspects /auth/me/
+        self.client.force_authenticate(user=self.creator_user)
+        me_res = self.client.get('/api/v1/auth/me/')
+        self.assertEqual(me_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_res.data['role'], 'CREATOR')
+        self.assertEqual(me_res.data['handle'], 'sso.creator')
+
+        # Creator cannot mint a Business Suite SSO ticket
+        forbidden_sso = self.client.post(
+            '/api/v1/auth/sso/ticket/',
+            {'target_portal': 'business', 'next_path': '/'},
+            format='json',
+        )
+        self.assertEqual(forbidden_sso.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Creator mints single-use SSO ticket for Creator Hub with open-redirect guard on next_path
+        ok_sso = self.client.post(
+            '/api/v1/auth/sso/ticket/',
+            {'target_portal': 'creator', 'next_path': '//evil.example.com'},
+            format='json',
+        )
+        self.assertEqual(ok_sso.status_code, status.HTTP_200_OK)
+        redirect_url = ok_sso.data['redirect_url']
+        parsed = urllib.parse.urlparse(redirect_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        code = qs['code'][0]
+        self.assertEqual(qs['next'][0], '/')
+
+        # Wrong target_portal exchange fails
+        anon = APIClient()
+        bad_exchange = anon.post(
+            '/api/v1/auth/sso/exchange/',
+            {'code': code, 'target_portal': 'business'},
+            format='json',
+        )
+        self.assertEqual(bad_exchange.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid exchange issues JWT pair and burns ticket atomically
+        good_exchange = anon.post(
+            '/api/v1/auth/sso/exchange/',
+            {'code': code, 'target_portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(good_exchange.status_code, status.HTTP_200_OK)
+        self.assertIn('access', good_exchange.data)
+        self.assertEqual(good_exchange.data['user']['email'], 'creator_sso@example.com')
+
+        # Replay attack rejected
+        replay = anon.post(
+            '/api/v1/auth/sso/exchange/',
+            {'code': code, 'target_portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(replay.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIsNotNone(CrossPortalSSOTicket.objects.first().used_at)
+
+    def test_saved_creator_bookmark_persists_and_syncs_business_shortlist(self):
+        """
+        Verify Business user bookmarking a creator persists in SavedCreatorBookmark and
+        mirrors cleanly into BusinessShortlist ('Saved Creators').
+        """
+        from apps.businesses.models import BusinessShortlist, ShortlistEntry
+
+        self.client.force_authenticate(user=self.biz_user)
+        t1 = self.client.post(
+            '/api/v1/auth/saved-creators/toggle/',
+            {'creator_slug': 'sso.creator'},
+            format='json',
+        )
+        self.assertEqual(t1.status_code, status.HTTP_200_OK)
+        self.assertTrue(t1.data['is_saved'])
+
+        list_res = self.client.get('/api/v1/auth/saved-creators/')
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_res.data['count'], 1)
+
+        sl = BusinessShortlist.objects.get(business=self.business, name='Saved Creators')
+        self.assertTrue(ShortlistEntry.objects.filter(shortlist=sl, creator=self.creator).exists())
+
+        t2 = self.client.post(
+            '/api/v1/auth/saved-creators/toggle/',
+            {'creator_slug': 'sso.creator'},
+            format='json',
+        )
+        self.assertEqual(t2.status_code, status.HTTP_200_OK)
+        self.assertFalse(t2.data['is_saved'])
+        self.assertFalse(ShortlistEntry.objects.filter(shortlist=sl, creator=self.creator).exists())
+
+    def test_wrong_portal_login_hints_only_after_credential_verification(self):
+        """
+        Verify authenticated portal-mismatch responses return structured account_portal redirect hints,
+        while wrong passwords return generic 401 without role enumeration.
+        """
+        # Wrong password for BUSINESS email on creator portal must NOT leak role hint
+        wrong_pw = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'brand_sso@example.com', 'password': 'WrongPassword!', 'portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(wrong_pw.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertNotIn('account_portal', wrong_pw.data)
+
+        # Valid BUSINESS credentials on creator portal reveal target portal safely
+        biz_on_creator = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'brand_sso@example.com', 'password': 'Password#2026!', 'portal': 'creator'},
+            format='json',
+        )
+        self.assertEqual(biz_on_creator.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(str(biz_on_creator.data['code'][0]), 'wrong_portal')
+        self.assertEqual(str(biz_on_creator.data['account_portal'][0]), 'business')
+
+        # Valid CREATOR credentials on business portal reveal creator portal safely
+        creator_on_biz = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'creator_sso@example.com', 'password': 'Password#2026!', 'portal': 'business'},
+            format='json',
+        )
+        self.assertEqual(creator_on_biz.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(str(creator_on_biz.data['code'][0]), 'wrong_portal')
+        self.assertEqual(str(creator_on_biz.data['account_portal'][0]), 'creator')
+
+        # Admin portal restriction never exposes hints to non-staff
+        biz_on_admin = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'brand_sso@example.com', 'password': 'Password#2026!', 'portal': 'admin'},
+            format='json',
+        )
+        self.assertEqual(biz_on_admin.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn('account_portal', biz_on_admin.data)
+
+    def test_password_reset_isolated_throttle_and_email_portal_label(self):
+        """
+        Verify /auth/password/forgot/ uses isolated 'password_reset' throttle scope (not blocked by
+        exhausted login attempts) and routes Business reset emails to Business Suite with portal label.
+        """
+        from django.core import mail
+
+        # Exhaust login 'auth' scope (5 hits)
+        for i in range(5):
+            self.client.post(
+                '/api/v1/auth/token/',
+                {'email': 'nobody@example.com', 'password': f'Bad{i}!'},
+                format='json',
+            )
+        blocked_login = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'nobody@example.com', 'password': 'BadFinal!'},
+            format='json',
+        )
+        self.assertEqual(blocked_login.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # Password reset still succeeds (isolated 'password_reset' scope) and mentions Business Suite
+        mail.outbox.clear()
+        with override_settings(
+            BUSINESS_PORTAL_URL='http://localhost:8083',
+            CREATOR_HUB_URL='http://localhost:8080',
+            CELERY_TASK_ALWAYS_EAGER=True,
+        ):
+            reset_res = self.client.post(
+                '/api/v1/auth/password/forgot/',
+                {'email': 'brand_sso@example.com'},
+                HTTP_ORIGIN='http://localhost:8080',
+                format='json',
+            )
+            self.assertEqual(reset_res.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('Business Suite', mail.outbox[0].body)
+        self.assertIn('http://localhost:8083/reset-password?token=', mail.outbox[0].body)
+
+
+class MfaAndSecurityRegressionTests(TestCase):
+    """
+    Regression tests for server-side Email-OTP MFA enforcement, password validation, and account logout/deletion.
+    """
+
+    def setUp(self) -> None:
+        from django.core.cache import cache
+        from rest_framework.test import APIClient
+
+        cache.clear()
+        self.client = APIClient()
+        self.staff_user = User.objects.create_user(
+            username='mfa_staff',
+            email='mfa_staff@influencers.com',
+            password='StrongMfaPassword#2026!',
+            role=UserRole.STAFF,
+            is_staff=True,
+            is_active=True,
+            mfa_enabled=True,
+        )
+
+    def test_mfa_enabled_login_requires_otp_before_issuing_tokens(self) -> None:
+        """Users with mfa_enabled=True receive mfa_required+mfa_token on login and real JWTs only after OTP verify."""
+        import re
+        from django.core import mail
+
+        mail.outbox.clear()
+        login_res = self.client.post(
+            '/api/v1/auth/token/',
+            {'email': 'mfa_staff@influencers.com', 'password': 'StrongMfaPassword#2026!', 'portal': 'admin'},
+            format='json',
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(login_res.data['mfa_required'])
+        self.assertIn('mfa_token', login_res.data)
+        self.assertNotIn('access', login_res.data)
+        self.assertEqual(len(mail.outbox), 1)
+
+        match = re.search(r'(\d{6})', mail.outbox[0].body)
+        self.assertIsNotNone(match)
+        otp_code = match.group(1)
+
+        # Wrong OTP rejected
+        bad_verify = self.client.post(
+            '/api/v1/auth/mfa/verify/',
+            {'mfa_token': login_res.data['mfa_token'], 'code': '000000'},
+            format='json',
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Correct OTP succeeds and returns real JWT tokens
+        good_verify = self.client.post(
+            '/api/v1/auth/mfa/verify/',
+            {'mfa_token': login_res.data['mfa_token'], 'code': otp_code},
+            format='json',
+        )
+        self.assertEqual(good_verify.status_code, status.HTTP_200_OK)
+        self.assertIn('access', good_verify.data)
+        self.assertIn('refresh', good_verify.data)
+
+        # Replay of spent mfa_token rejected
+        replay = self.client.post(
+            '/api/v1/auth/mfa/verify/',
+            {'mfa_token': login_res.data['mfa_token'], 'code': otp_code},
+            format='json',
+        )
+        self.assertEqual(replay.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_creator_registration_enforces_django_password_validators(self) -> None:
+        """Creator registration rejects common passwords when user supplies a custom password."""
+        res = self.client.post(
+            '/api/v1/auth/creator/register/',
+            {
+                'email': 'weak_creator@example.com',
+                'username': 'weakcreator99',
+                'password': 'password123',
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+
+
 
 

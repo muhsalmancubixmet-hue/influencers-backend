@@ -223,14 +223,27 @@ def create_social_post(*, user: User, validated_data: Dict) -> SocialPost:
     if not media_items:
         raise ValidationError('At least one image or video attachment is required.')
 
-    # Step 2: Determine post layout classification if caller sent generic or carousel slides
+    # Step 2: Derive accurate post layout classification from actual media slides
     requested_type = validated_data.get('post_type') or PostType.IMAGE
+    first_slide = media_items[0]
+    first_media_type = (first_slide.get('media_type') or 'IMAGE').upper()
+    if first_slide.get('media_asset_id'):
+        first_asset = MediaAsset.objects.filter(
+            id=first_slide['media_asset_id'],
+            uploader=user,
+            is_deleted=False,
+        ).only('file_type').first()
+        if first_asset and first_asset.file_type == 'VIDEO':
+            first_media_type = 'VIDEO'
+        elif first_asset and first_asset.file_type == 'IMAGE':
+            first_media_type = 'IMAGE'
+
     if len(media_items) > 1:
         post_type = PostType.CAROUSEL
-    elif requested_type in {PostType.IMAGE, PostType.VIDEO, PostType.REEL, PostType.CAROUSEL}:
-        post_type = requested_type
+    elif first_media_type == 'VIDEO':
+        post_type = requested_type if requested_type in {PostType.REEL, PostType.VIDEO} else PostType.REEL
     else:
-        post_type = PostType.VIDEO if media_items[0].get('media_type') == 'VIDEO' else PostType.IMAGE
+        post_type = PostType.IMAGE
 
     # Step 3: Resolve optional taxonomy location and verified campaign reference
     location_obj = None
@@ -242,6 +255,19 @@ def create_social_post(*, user: User, validated_data: Dict) -> SocialPost:
     linked_campaign_id = validated_data.get('linked_campaign_id')
     if linked_campaign_id:
         campaign_obj = Campaign.objects.filter(id=linked_campaign_id, is_deleted=False).first()
+        if not campaign_obj:
+            raise ValidationError("Linked campaign does not exist.")
+        is_owner_biz = bool(business_profile and campaign_obj.business_id == business_profile.id)
+        is_accepted_creator = bool(
+            creator_profile
+            and campaign_obj.bids.filter(
+                creator=creator_profile,
+                status__in=['ACCEPTED', 'SHORTLISTED'],
+                is_deleted=False,
+            ).exists()
+        )
+        if not (is_owner_biz or is_accepted_creator):
+            raise ValidationError("You do not have permission to link this campaign to a post.")
 
     # Step 4: Parse unique lowercase hashtags from caption text
     hashtags = []

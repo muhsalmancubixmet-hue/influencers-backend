@@ -417,22 +417,22 @@ class PublicCampaignListSerializer(serializers.ModelSerializer):
         return obj.location is None
 
     def get_platform(self, obj) -> str:
-        return "Instagram"
+        """Infer primary social platform from deliverables specification without hardcoding."""
+        spec = (obj.deliverables_spec or '').lower()
+        for label in ('YouTube', 'TikTok', 'Instagram', 'LinkedIn', 'X'):
+            if label.lower() in spec:
+                return label
+        return "Multi-platform"
 
     def get_budgetMin(self, obj) -> int:
-        return (obj.total_budget_cents or 3000000) // 100
+        return (obj.total_budget_cents or 0) // 100
 
     def get_budgetMax(self, obj):
         min_val = self.get_budgetMin(obj)
-        return int(min_val * 1.5)
+        return min_val if min_val > 0 else 0
 
     def get_budgetNote(self, obj) -> str:
-        return "+ deliverables"
-
-    def get_deliverables(self, obj) -> str:
-        if obj.deliverables and isinstance(obj.deliverables, list):
-            return " · ".join(obj.deliverables)
-        return "2 reels · 4 stories"
+        return "+ deliverables" if (obj.total_budget_cents or 0) > 0 else "Negotiable"
 
     def get_deadline(self, obj) -> str:
         return obj.deadline.strftime("%b %d") if obj.deadline else "Open"

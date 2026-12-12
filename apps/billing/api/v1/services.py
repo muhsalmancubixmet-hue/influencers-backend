@@ -135,8 +135,21 @@ def verify_razorpay_payment(
     except Exception as exc:
         raise ValidationError(f"Invalid payment signature verification failed: {str(exc)}")
 
-    # Step 2: Atomic database mutation with row locking
+    # Step 2: Atomic database mutation with row locking and order/plan integrity checks
     with transaction.atomic():
+        try:
+            plan = Plan.objects.get(id=plan_id, is_active=True, is_deleted=False)
+        except (Plan.DoesNotExist, ValueError):
+            raise ValidationError(f"Plan '{plan_id}' does not exist or is inactive.")
+
+        # Prevent replay of an already-settled Razorpay payment ID across orders/users
+        if Payment.objects.filter(
+            gateway_reference=razorpay_payment_id,
+            status=PaymentStatus.PAID,
+            is_deleted=False,
+        ).exists():
+            raise ValidationError("This Razorpay payment reference has already been redeemed.")
+
         try:
             payment = Payment.objects.select_for_update().get(
                 gateway_reference=razorpay_order_id,
@@ -144,31 +157,22 @@ def verify_razorpay_payment(
                 is_deleted=False
             )
         except Payment.DoesNotExist:
-            payment = None
+            raise ValidationError(f"Pending checkout order '{razorpay_order_id}' was not found for this account.")
 
-        try:
-            plan = Plan.objects.get(id=plan_id, is_deleted=False)
-        except (Plan.DoesNotExist, ValueError):
-            raise ValidationError(f"Plan '{plan_id}' does not exist.")
+        if payment.status == PaymentStatus.PAID:
+            raise ValidationError("This checkout order has already been verified and settled.")
+
+        # Strictly reject plan substitution where order amount/currency does not match target plan
+        if payment.amount_cents != plan.price_cents or payment.currency != plan.currency:
+            raise ValidationError("Payment order amount does not match the selected subscription plan.")
 
         now = timezone.now()
         period_days = 365 if plan.interval == 'YEARLY' else 30
         period_end = now + timedelta(days=period_days)
 
-        if payment:
-            payment.status = PaymentStatus.PAID
-            payment.gateway_reference = razorpay_payment_id
-            payment.save(update_fields=['status', 'gateway_reference', 'updated_at'])
-        else:
-            payment = Payment.objects.create(
-                user=user,
-                payment_type=PaymentType.SUBSCRIPTION,
-                amount_cents=plan.price_cents,
-                currency=plan.currency,
-                status=PaymentStatus.PAID,
-                method=PaymentMethod.RAZORPAY,
-                gateway_reference=razorpay_payment_id,
-            )
+        payment.status = PaymentStatus.PAID
+        payment.gateway_reference = razorpay_payment_id
+        payment.save(update_fields=['status', 'gateway_reference', 'updated_at'])
 
         # Step 3: Activate or update Subscription
         subscription = Subscription.objects.filter(user=user, is_deleted=False).first()
@@ -264,6 +268,26 @@ def process_payment_refund(
                 f"Requested: {requested_fmt} {payment.currency}, Max refundable: {max_refundable_fmt} {payment.currency}."
             )
 
+        # Step 2.5: Dispatch live Razorpay gateway refund when processing a live Razorpay payment
+        if (
+            payment.method == PaymentMethod.RAZORPAY
+            and payment.gateway_reference
+            and payment.gateway_reference.startswith('pay_')
+            and getattr(settings, 'RAZORPAY_KEY_ID', '')
+            and getattr(settings, 'RAZORPAY_KEY_SECRET', '')
+        ):
+            try:
+                client = get_razorpay_client()
+                client.payment.refund(
+                    payment.gateway_reference,
+                    {
+                        'amount': refund_amount_cents,
+                        'notes': {'reason': reason[:200], 'admin': admin_user.email},
+                    },
+                )
+            except Exception as exc:
+                raise ValidationError(f"Razorpay gateway refund failed: {str(exc)}")
+
         # Step 3: Execute atomic database update and log audit trail
         payment.refunded_amount_cents += refund_amount_cents
         payment.refund_reason = (payment.refund_reason + f"\n[{admin_user.email}]: {reason}").strip()
@@ -283,3 +307,51 @@ def process_payment_refund(
         )
 
     return payment
+
+
+def process_razorpay_webhook_event(
+    *,
+    raw_body: str,
+    signature: str,
+    webhook_secret: str,
+    payload: dict,
+) -> dict:
+    """
+    Verify Razorpay webhook HMAC-SHA256 signature and reconcile payment/refund ledger idempotently.
+
+    :param raw_body: Raw unparsed request body string.
+    :param signature: Header X-Razorpay-Signature value.
+    :param webhook_secret: Configured RAZORPAY_WEBHOOK_SECRET.
+    :param payload: Parsed JSON webhook dictionary.
+    :return: Dictionary summarizing processed event state.
+    :raises ValidationError: If HMAC signature verification fails.
+    """
+    import hashlib
+    import hmac
+
+    expected_sig = hmac.new(
+        webhook_secret.encode('utf-8'),
+        raw_body.encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
+    if not signature or not hmac.compare_digest(expected_sig, signature):
+        raise ValidationError("Invalid Razorpay webhook signature.")
+
+    event_name = str(payload.get('event', '')).strip()
+    entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
+    order_id = entity.get('order_id')
+    payment_id = entity.get('id')
+
+    if event_name == 'payment.captured' and (order_id or payment_id):
+        with transaction.atomic():
+            payment = Payment.objects.select_for_update().filter(
+                gateway_reference__in=[ref for ref in (order_id, payment_id) if ref],
+                is_deleted=False,
+            ).first()
+            if payment and payment.status == PaymentStatus.PENDING:
+                payment.status = PaymentStatus.PAID
+                if payment_id:
+                    payment.gateway_reference = payment_id
+                payment.save(update_fields=['status', 'gateway_reference', 'updated_at'])
+
+    return {'status': 'processed', 'event': event_name or 'ignored'}

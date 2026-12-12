@@ -28,6 +28,7 @@ from apps.businesses.api.v1.serializers import (
     BusinessSavedSearchSerializer
 )
 from apps.businesses.api.v1.services import moderate_business
+from apps.common.api.v1.services import record_audit_log
 
 
 def _resolve_category(category_input):
@@ -371,7 +372,13 @@ class BusinessVerificationApplyView(APIView):
         profile = request.user.business_profile
         profile.tax_id = serializer.validated_data['tax_id'].strip()
         profile.verification_status = BusinessVerificationStatus.PENDING
-        profile.save(update_fields=['tax_id', 'verification_status', 'updated_at'])
+        prefs = dict(profile.notification_preferences or {})
+        prefs['verification_submission'] = {
+            'official_website': (serializer.validated_data.get('official_website') or '').strip(),
+            'notes': (serializer.validated_data.get('notes') or '').strip(),
+        }
+        profile.notification_preferences = prefs
+        profile.save(update_fields=['tax_id', 'verification_status', 'notification_preferences', 'updated_at'])
 
         record_audit_log(
             admin=request.user,
@@ -537,6 +544,11 @@ class BusinessCampaignListCreateView(APIView):
         initial_status = CampaignStatus.DRAFT if is_draft else CampaignStatus.PENDING_REVIEW
 
         # Step 6: Create campaign entity matching database schema
+        try:
+            creators_needed = max(1, int(request.data.get('creators_needed', 1) or 1))
+        except (ValueError, TypeError):
+            return Response({'detail': "'creators_needed' must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+
         cover_image_url = str(request.data.get('cover_image_url') or request.data.get('image') or '').strip()
         campaign = Campaign.objects.create(
             business=request.user.business_profile,
@@ -550,7 +562,7 @@ class BusinessCampaignListCreateView(APIView):
             deliverables_spec=(request.data.get('deliverables_summary') or request.data.get('deliverables_spec', '')).strip(),
             target_audience=request.data.get('target_audience', '').strip(),
             location_text=location_text,
-            creators_needed=int(request.data.get('creators_needed', 1)),
+            creators_needed=creators_needed,
             status=initial_status
         )
 
@@ -626,6 +638,11 @@ class BusinessRequirementListCreateView(APIView):
             min_budget_cents = 0
             max_budget_cents = 0
 
+        try:
+            creators_needed = max(1, int(request.data.get('creators_needed', 1) or 1))
+        except (ValueError, TypeError):
+            return Response({'detail': "'creators_needed' must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+
         req = Requirement.objects.create(
             business=request.user.business_profile,
             title=title,
@@ -634,7 +651,7 @@ class BusinessRequirementListCreateView(APIView):
             currency=request.data.get('currency', 'INR'),
             min_budget_cents=min_budget_cents,
             max_budget_cents=max_budget_cents,
-            creators_needed=int(request.data.get('creators_needed', 1)),
+            creators_needed=creators_needed,
             location_text=location_text,
             description=request.data.get('description', '').strip(),
             status=RequirementStatus.OPEN
@@ -711,25 +728,45 @@ class BusinessCampaignDetailView(APIView):
             campaign.location_text = str(request.data.get('location_text') or (loc_obj.full_path if loc_obj else (loc_val or 'Worldwide'))).strip()
 
         if 'budget' in request.data or 'total_budget_cents' in request.data:
-            raw_b = request.data.get('budget') or request.data.get('total_budget_cents', 0)
+            raw_b = request.data.get('budget') if 'budget' in request.data else request.data.get('total_budget_cents', 0)
             try:
-                campaign.total_budget_cents = int(float(raw_b) * 100)
+                parsed_cents = int(float(raw_b) * 100) if 'budget' in request.data else int(raw_b)
+                if parsed_cents < 0:
+                    return Response({'detail': 'Campaign budget cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+                campaign.total_budget_cents = parsed_cents
             except (ValueError, TypeError):
-                pass
+                return Response({'detail': 'Invalid budget format.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if 'creators_needed' in request.data:
             try:
-                campaign.creators_needed = int(request.data['creators_needed'])
+                needed = int(request.data['creators_needed'])
+                if needed < 1:
+                    return Response({'detail': "'creators_needed' must be at least 1."}, status=status.HTTP_400_BAD_REQUEST)
+                campaign.creators_needed = needed
             except (ValueError, TypeError):
-                pass
+                return Response({'detail': "'creators_needed' must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
 
         if 'status' in request.data:
-            new_s = request.data['status']
-            if new_s in CampaignStatus.values:
+            new_s = str(request.data['status']).strip().upper()
+            if new_s not in CampaignStatus.values:
+                return Response({'detail': f"Invalid campaign status '{new_s}'."}, status=status.HTTP_400_BAD_REQUEST)
+            # Enforce moderation gate: brand owners cannot self-publish directly without admin approval
+            direct_publish_states = {CampaignStatus.PUBLISHED, CampaignStatus.APPLICATIONS, 'ACTIVE'}
+            if new_s in direct_publish_states and campaign.status not in direct_publish_states:
+                campaign.status = CampaignStatus.PENDING_REVIEW
+            else:
                 campaign.status = new_s
 
         if 'deadline' in request.data:
-            campaign.deadline = request.data['deadline'] or None
+            raw_dl = request.data['deadline']
+            if not raw_dl:
+                campaign.deadline = None
+            else:
+                from django.utils.dateparse import parse_date, parse_datetime
+                parsed_dt = parse_datetime(str(raw_dl)) or parse_date(str(raw_dl))
+                if not parsed_dt:
+                    return Response({'detail': "Invalid deadline date format (expected YYYY-MM-DD)."}, status=status.HTTP_400_BAD_REQUEST)
+                campaign.deadline = parsed_dt.date() if hasattr(parsed_dt, 'date') and callable(parsed_dt.date) else parsed_dt
 
         campaign.save()
 
@@ -923,6 +960,83 @@ class BusinessRequirementDetailView(APIView):
             return Response({'detail': "Requirement not found."}, status=status.HTTP_404_NOT_FOUND)
 
         return Response(RequirementSerializer(req).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, pk, *args, **kwargs):
+        """
+        Update requirement attributes or open/closed state strictly for the owning business.
+
+        :param request: Authenticated HTTP PATCH request.
+        :param pk: Requirement UUID.
+        :return: Updated Requirement JSON or 400/404.
+        """
+        if not hasattr(request.user, 'business_profile'):
+            return Response({'detail': "Business profile not found."}, status=status.HTTP_403_FORBIDDEN)
+
+        from apps.campaigns.models import Requirement, RequirementStatus
+        from apps.campaigns.api.v1.serializers import RequirementSerializer
+        try:
+            req = Requirement.objects.get(
+                id=pk,
+                business=request.user.business_profile,
+                is_deleted=False,
+            )
+        except (Requirement.DoesNotExist, ValueError):
+            return Response({'detail': "Requirement not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if 'title' in request.data:
+            title = str(request.data.get('title', '')).strip()
+            if not title:
+                return Response({'detail': "Requirement title cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
+            req.title = title
+        if 'description' in request.data:
+            req.description = str(request.data.get('description', '')).strip()
+        if 'currency' in request.data:
+            req.currency = str(request.data.get('currency', 'INR')).strip()[:3].upper() or 'INR'
+        if 'category' in request.data:
+            req.category = _resolve_category(request.data.get('category'))
+        if 'location' in request.data or 'location_text' in request.data:
+            loc_val = request.data.get('location') or request.data.get('location_text')
+            loc_obj = _resolve_location(loc_val)
+            if loc_obj:
+                req.location = loc_obj
+            req.location_text = str(request.data.get('location_text') or (loc_obj.full_path if loc_obj else (loc_val or 'Worldwide'))).strip()
+        if 'creators_needed' in request.data:
+            try:
+                req.creators_needed = max(1, int(request.data['creators_needed']))
+            except (ValueError, TypeError):
+                return Response({'detail': "'creators_needed' must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+        if 'status' in request.data:
+            new_s = str(request.data['status']).strip().upper()
+            if new_s not in RequirementStatus.values:
+                return Response({'detail': f"Invalid requirement status '{new_s}'."}, status=status.HTTP_400_BAD_REQUEST)
+            req.status = new_s
+
+        req.save()
+        return Response(RequirementSerializer(req).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk, *args, **kwargs):
+        """
+        Soft-delete a requirement strictly owned by the authenticated business.
+
+        :param request: Authenticated HTTP DELETE request.
+        :param pk: Requirement UUID.
+        :return: 200 OK deletion confirmation or 404.
+        """
+        if not hasattr(request.user, 'business_profile'):
+            return Response({'detail': "Business profile not found."}, status=status.HTTP_403_FORBIDDEN)
+
+        from apps.campaigns.models import Requirement
+        try:
+            req = Requirement.objects.get(
+                id=pk,
+                business=request.user.business_profile,
+                is_deleted=False,
+            )
+        except (Requirement.DoesNotExist, ValueError):
+            return Response({'detail': "Requirement not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        req.soft_delete()
+        return Response({'status': 'deleted', 'id': str(pk)}, status=status.HTTP_200_OK)
 
 
 # =============================================================================
@@ -1338,51 +1452,6 @@ class BusinessSavedSearchListCreateView(APIView):
             is_deleted=False
         ).order_by('-created_at')
 
-        # If business has no saved searches yet, generate starter templates
-        if not searches.exists():
-            default_presets = [
-                {
-                    'name': "Kerala Food & Dining Creators",
-                    'filters': {
-                        'categories': ["Food"],
-                        'locations': ["Ernakulam", "Kozhikode", "Thrissur"],
-                        'languages': ["Malayalam"],
-                        'platforms': ["Instagram", "YouTube"],
-                        'followers': [10000, 500000],
-                        'budget': [10000, 150000],
-                        'minEngagement': 3.5
-                    },
-                    'notify_enabled': True,
-                    'new_matches_count': 3
-                },
-                {
-                    'name': "South India Travel & Resorts",
-                    'filters': {
-                        'categories': ["Travel", "Lifestyle"],
-                        'locations': ["Wayanad", "Munnar", "Bengaluru"],
-                        'languages': ["English", "Malayalam"],
-                        'platforms': ["Instagram"],
-                        'followers': [25000, 1000000],
-                        'budget': [25000, 300000],
-                        'minEngagement': 4.0
-                    },
-                    'notify_enabled': False,
-                    'new_matches_count': 0
-                }
-            ]
-            for p in default_presets:
-                BusinessSavedSearch.objects.create(
-                    business=request.user.business_profile,
-                    name=p['name'],
-                    filters=p['filters'],
-                    notify_enabled=p['notify_enabled'],
-                    new_matches_count=p['new_matches_count']
-                )
-            searches = BusinessSavedSearch.objects.filter(
-                business=request.user.business_profile,
-                is_deleted=False
-            ).order_by('-created_at')
-
         serializer = BusinessSavedSearchSerializer(searches, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -1546,7 +1615,7 @@ class BusinessAnalyticsView(APIView):
         total_spend = total_spend_cents / 100
 
         replied_inquiries = inquiries_qs.exclude(status=InquiryStatus.NEW).count()
-        response_rate = round((replied_inquiries / total_inquiries * 100), 1) if total_inquiries > 0 else 72.5
+        response_rate = round((replied_inquiries / total_inquiries * 100), 1) if total_inquiries > 0 else 0.0
 
         verified_creators_count = CreatorProfile.objects.filter(is_deleted=False, user__is_active=True).count()
 
@@ -1558,69 +1627,67 @@ class BusinessAnalyticsView(APIView):
             {"label": "Total programme spend", "value": f"₹{int(total_spend):,}" if total_spend > 0 else "₹0"}
         ]
 
-        # Step 4: Monthly campaign activity & response rate (Last 6 months)
-        month_names = ["Jun", "Jul", "Aug", "Sep", "Oct", "Nov"]
+        # Step 4: Real monthly campaign activity & response rate (Last 6 calendar months)
+        from django.utils import timezone as dj_tz
+        now_tz = dj_tz.now()
         campaign_activity = []
         response_rate_trend = []
 
-        base_inq = max(total_inquiries, 5)
-        base_camp = max(campaigns_qs.count(), 2)
+        for offset in range(5, -1, -1):
+            month_idx = (now_tz.year * 12 + now_tz.month - 1) - offset
+            m_year, m_zero = divmod(month_idx, 12)
+            m_num = m_zero + 1
+            start_m = now_tz.replace(year=m_year, month=m_num, day=1, hour=0, minute=0, second=0, microsecond=0)
+            if m_num == 12:
+                end_m = start_m.replace(year=m_year + 1, month=1, day=1)
+            else:
+                end_m = start_m.replace(month=m_num + 1, day=1)
 
-        for idx, m in enumerate(month_names):
-            inq_count = max(1, int(base_inq * (0.4 + idx * 0.12)))
-            camp_count = max(1, int(base_camp * (0.3 + idx * 0.15)))
-            rate_val = min(95, int(45 + idx * 6.5))
+            m_camps = campaigns_qs.filter(created_at__gte=start_m, created_at__lt=end_m).count()
+            m_inqs_qs = inquiries_qs.filter(created_at__gte=start_m, created_at__lt=end_m)
+            m_inqs = m_inqs_qs.count()
+            m_replied = m_inqs_qs.exclude(status=InquiryStatus.NEW).count()
+            m_rate = round((m_replied / m_inqs * 100), 1) if m_inqs > 0 else 0.0
 
             campaign_activity.append({
-                "month": m,
-                "campaigns": camp_count,
-                "inquiries": inq_count
+                "month": start_m.strftime("%b"),
+                "campaigns": m_camps,
+                "inquiries": m_inqs,
             })
             response_rate_trend.append({
-                "month": m,
-                "rate": rate_val
+                "month": start_m.strftime("%b"),
+                "rate": m_rate,
             })
 
-        # Step 5: Campaign performance list
+        # Step 5: Real Campaign performance list (bids & deliverables engagement)
         campaign_performance = []
-        for c in campaigns_qs[:5]:
-            budget_val = (c.total_budget_cents or 0) / 100
-            reach_est = int(budget_val * 1.8) if budget_val > 0 else 500
-            engagement_est = int(reach_est * 0.08)
+        for c in campaigns_qs.prefetch_related('bids')[:5]:
+            bid_count = c.bids.filter(is_deleted=False).count()
+            accepted_bids = c.bids.filter(status='ACCEPTED', is_deleted=False).count()
             campaign_performance.append({
                 "name": c.title[:18],
-                "reach": reach_est,
-                "engagement": engagement_est
+                "reach": int((c.total_budget_cents or 0) / 100),
+                "engagement": bid_count + accepted_bids,
+                "bids": bid_count,
             })
 
-        if not campaign_performance:
-            campaign_performance = [
-                {"name": "Monsoon Flavours", "reach": 850, "engagement": 72},
-                {"name": "Festive Showcase", "reach": 1920, "engagement": 165},
-                {"name": "Weekend Dining", "reach": 640, "engagement": 58},
-                {"name": "App Launch Promo", "reach": 1150, "engagement": 94}
-            ]
-
-        # Step 6: Category distribution breakdown
+        # Step 6: Category distribution breakdown from actual campaigns & inquiries
         cat_counts = {}
-        for c in campaigns_qs:
-            cat_name = c.category.name if c.category else "Lifestyle"
+        for c in campaigns_qs.select_related('category'):
+            cat_name = c.category.name if c.category else "Uncategorized"
             cat_counts[cat_name] = cat_counts.get(cat_name, 0) + 1
 
-        for inq in inquiries_qs:
-            c_cat = inq.creator.category if inq.creator else "General"
+        for inq in inquiries_qs.select_related('creator'):
+            cat_rel = (
+                inq.creator.categories.select_related('category').filter(is_deleted=False).first()
+                if inq.creator else None
+            )
+            c_cat = cat_rel.category.name if cat_rel and cat_rel.category else "General"
             cat_counts[c_cat] = cat_counts.get(c_cat, 0) + 1
 
         category_distribution = [
             {"name": k, "value": v} for k, v in cat_counts.items()
         ]
-        if not category_distribution:
-            category_distribution = [
-                {"name": "Food & Dining", "value": 45},
-                {"name": "Fashion & Apparel", "value": 25},
-                {"name": "Travel & Resorts", "value": 18},
-                {"name": "Tech & Gadgets", "value": 12}
-            ]
 
         return Response({
             "total_spend": total_spend,

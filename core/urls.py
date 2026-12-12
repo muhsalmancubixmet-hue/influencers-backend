@@ -51,8 +51,11 @@ def stream_media_with_range(request, path: str):
     :return: HttpResponse/StreamingHttpResponse/FileResponse with Accept-Ranges header.
     :raises Http404: If path escapes MEDIA_ROOT or file does not exist.
     """
+    media_root = getattr(settings, 'MEDIA_ROOT', None)
+    if not media_root:
+        raise Http404("Local media storage is not configured.")
     try:
-        full_path = safe_join(str(settings.MEDIA_ROOT), path)
+        full_path = safe_join(str(media_root), path)
     except SuspiciousFileOperation as err:
         raise Http404("Invalid media path.") from err
 

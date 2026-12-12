@@ -142,7 +142,7 @@ class AdminRequirementDetailView(APIView):
             )
         except ValidationError as err:
             detail = err.message if hasattr(err, 'message') else (err.messages[0] if hasattr(err, 'messages') and err.messages else str(err))
-            return Response({'detail': detail, 'code': 'CONTACT_BLOCKED'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = RequirementSerializer(req)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -161,6 +161,7 @@ class CreatorOpportunitiesListView(APIView):
             is_deleted=False
         ).order_by('-is_featured', '-created_at')
 
+        target_id = request.query_params.get('id')
         category = request.query_params.get('category') or request.query_params.get('category_id')
         search = request.query_params.get('search', '').strip()
         location = request.query_params.get('location') or request.query_params.get('location_id')
@@ -168,12 +169,23 @@ class CreatorOpportunitiesListView(APIView):
         min_budget = request.query_params.get('min_budget')
         max_budget = request.query_params.get('max_budget')
 
+        if target_id:
+            import uuid
+            try:
+                uuid.UUID(str(target_id))
+                campaigns = campaigns.filter(id=target_id)
+            except (ValueError, TypeError):
+                return Response({'detail': 'Invalid opportunity id format.'}, status=status.HTTP_400_BAD_REQUEST)
+
         if category and category.lower() != 'all':
-            campaigns = campaigns.filter(
-                Q(category_id=category) if (category.isdigit() or len(category) == 36) else (
+            import uuid
+            try:
+                uuid.UUID(str(category))
+                campaigns = campaigns.filter(category_id=category)
+            except (ValueError, TypeError):
+                campaigns = campaigns.filter(
                     Q(category__name__icontains=category) | Q(category__slug__iexact=category)
                 )
-            )
         if search:
             campaigns = campaigns.filter(
                 Q(title__icontains=search) |
@@ -230,7 +242,10 @@ class CreatorOpportunityApplyView(APIView):
             )
         except ValidationError as err:
             detail = err.message if hasattr(err, 'message') else (err.messages[0] if hasattr(err, 'messages') and err.messages else str(err))
-            return Response({'detail': detail, 'code': 'CONTACT_BLOCKED'}, status=status.HTTP_400_BAD_REQUEST)
+            err_payload = {'detail': detail}
+            if 'contact' in detail.lower() or 'off-platform' in detail.lower():
+                err_payload['code'] = 'CONTACT_BLOCKED'
+            return Response(err_payload, status=status.HTTP_400_BAD_REQUEST)
 
         out_serializer = CampaignBidSerializer(bid)
         return Response(out_serializer.data, status=status.HTTP_201_CREATED)
